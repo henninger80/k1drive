@@ -6,22 +6,21 @@
 //! **State owned:** none. A restore is a change in the cloud, as one made in its web interface
 //! is: nothing of it is recorded here. The next sync brings the restored content as an
 //! ordinary change from the cloud, through the guards and the plan's tables every such change
-//! takes (`docs/design/writes.md` §4.2, `docs/design/sync.md` §6.3): an edit made here
-//! meanwhile is kept as a conflict copy, and a file removed here meanwhile comes back.
+//! takes: an edit made here meanwhile is kept as a conflict copy, and a file removed here meanwhile
+//! comes back.
 //!
 //! **Answers for:** whether a restore may be sent now ([`decide_restore`], pure), and the thin
-//! steps around it: the folder's mount says which item a path is — nothing is opened, so
-//! nothing is downloaded —, the cloud is asked, and its answer becomes a refusal by name.
-//! OneDrive restores by one request; Google Drive, which has
-//! none, downloads the version and uploads it a part at a time, and asks [`FolderCheck`] before
-//! each part: a pause, a switch to read-only or a save of the file here ends it there, with the
-//! file's content in the cloud as it was. No lock of the folder is taken: an answer the cloud is
-//! slow to give keeps no other call waiting, but for another restore of the account, which waits
-//! its turn (`FileCalls::restore_turn`); nothing of the folder's parts is held while it is
-//! awaited. The request is counted in `FileCalls`' `RestoreRequests` while it is in flight,
-//! so that a switch to read-only waits for it before the account gives its token up, whatever
-//! became of the folder's mount meanwhile. How each restore ended goes into the journal, by the
-//! item's number.
+//! steps around it: the folder's mount says which item a path is — nothing is opened, so nothing is
+//! downloaded —, the cloud is asked, and its answer becomes a refusal by name. OneDrive restores by
+//! one request; Google Drive, which has none, downloads the version and uploads it a part at a
+//! time, and asks [`FolderCheck`] before each part: a pause, a switch to read-only or a save of the
+//! file here ends it there, with the file's content in the cloud as it was. No lock of the folder
+//! is taken: an answer the cloud is slow to give keeps no other call waiting, but for another
+//! restore of the account, which waits its turn (`FileCalls::restore_turn`); nothing of the
+//! folder's parts is held while it is awaited. The request is counted in `FileCalls`'
+//! `RestoreRequests` while it is in flight, so that a switch to read-only waits for it before the
+//! account gives its token up, whatever became of the folder's mount meanwhile. How each restore
+//! ended goes into the journal, by the item's number.
 //!
 //! **Tested without the rest:** [`decide_restore`], a test per case; the steps over the
 //! mount's fixture, with the cloud in wiremock.
@@ -96,8 +95,7 @@ pub enum RestoreRefusal {
     Throttled { seconds_left: u64 },
     #[error("the file is open for writing")]
     OpenForWriting,
-    /// The file is in a folder shared with the account that takes no change
-    /// (`docs/design/shared-folders.md` §3.7).
+    /// The file is in a folder shared with the account that takes no change.
     #[error("the file is in a folder shared with you that takes no change here")]
     SharedFolderReadOnly,
     /// What the folder shows of the file is not the content the two sides agreed on: the
@@ -158,15 +156,14 @@ impl FileCalls {
 
     /// `Files.RestoreRevision`: makes revision `revision_id` the current content of the file
     /// at `path` in the cloud, while the file is what `item_tag` says was read of it
-    /// ([`list_revisions`](Self::list_revisions)). One restore of the account runs at a time:
-    /// this one first waits for its turn. [`decide_restore`] is asked before the cloud is, and
-    /// again after ([`FolderCheck`]): a program may have saved the file meanwhile; where the
-    /// cloud is sent the version a part at a time, before each part too. The restore is sent
-    /// once, guarded by the tag. A throttle holds all of the folder's sending, as a step's
-    /// does. Any answer that may have changed the file asks for a sync, which brings the
-    /// restored content here. Both go to the sync of this folder that
-    /// runs when the cloud answers: the one read before may have been replaced meanwhile, and
-    /// a folder registered since is told nothing.
+    /// ([`list_revisions`](Self::list_revisions)). One restore of the account runs at a time: this
+    /// one first waits for its turn. [`decide_restore`] is asked before the cloud is, and again
+    /// after ([`FolderCheck`]): a program may have saved the file meanwhile; where the cloud is
+    /// sent the version a part at a time, before each part too. The restore is sent once, guarded
+    /// by the tag. A throttle holds all of the folder's sending, as a step's does. Any answer that
+    /// may have changed the file asks for a sync, which brings the restored content here. Both go
+    /// to the sync of this folder that runs when the cloud answers: the one read before may have
+    /// been replaced meanwhile, and a folder registered since is told nothing.
     #[tracing::instrument(parent = &self.span, target = "k1drive_account", level = "error", skip_all)]
     pub(crate) async fn restore_revision(&self, path: &Path, item_tag: &str, revision_id: &str) -> Result<(), SyncError> {
         if item_tag.is_empty() || matches!(revision_id, "" | "." | "..") {

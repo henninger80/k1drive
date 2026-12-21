@@ -1,7 +1,6 @@
 //! A directory that was removed here: its removal is sent on a positive condition — all the
-//! rows say the cloud has below it was shown here and removed here by the user
-//! (`docs/design/sync.md` §6.4). Otherwise the removal
-//! is of the folder alone. And a directory the folder cannot show, which is in the folder
+//! rows say the cloud has below it was shown here and removed here by the user. Otherwise the
+//! removal is of the folder alone. And a directory the folder cannot show, which is in the folder
 //! only because it holds the user's own: nothing of its place is sent.
 
 use k1drive_reason::Reason;
@@ -61,11 +60,10 @@ fn with_its_inside(notebook: Item) -> Vec<Item> {
     vec![notebook, listed(4, ItemKind::File, within, "Untitled Section.one"), listed(5, ItemKind::Directory, within, "Group"), listed(6, ItemKind::File, id(5), "Inside.one")]
 }
 
-/// What is inside a OneNote notebook goes with it (`docs/design/cloud-services.md` §6.4.1): an
-/// `rm -r` of the directory that holds it is one removal, with the notebook among what goes; a
-/// notebook not shown yet, and one the folder cannot show (of a reserved name), is what the
-/// folder never showed, as any item. The notebook alone removed is one
-/// removal of a file, and of its inside nothing is planned.
+/// What is inside a OneNote notebook goes with it: an `rm -r` of the directory that holds it is one
+/// removal, with the notebook among what goes; a notebook not shown yet, and one the folder cannot
+/// show (of a reserved name), is what the folder never showed, as any item. The notebook alone
+/// removed is one removal of a file, and of its inside nothing is planned.
 #[test]
 fn a_directory_removed_with_a_notebook_in_it_is_one_removal_that_takes_what_is_inside() {
     let of = |notebook: Item| cannot_be_shown(input([vec![removed_here(synced_directory(2, ROOT, "d"))], with_its_inside(notebook)].concat()), &[4, 5, 6]);

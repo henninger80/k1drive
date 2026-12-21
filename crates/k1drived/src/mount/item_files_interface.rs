@@ -4,7 +4,7 @@
 //! **State owned:** none; it holds the parts it asks. A path is turned into an item by
 //! ONE reader (`ItemReader::find_item_by_path`), here and nowhere else in `mount`.
 //!
-//! **Answers for:** `io.github.kartas39.K1Drive.Files` (`docs/design/desktop.md` §2.3) and `Folder.FreeUpSpace`,
+//! **Answers for:** `io.github.kartas39.K1Drive.Files` and `Folder.FreeUpSpace`,
 //! `PinnedCount`, `PinnedBytes`: download now, free up, pin and unpin, the status of a path,
 //! and what the space below a directory is made of; and the answers of `UploadQueue` for what
 //! was removed in a folder shared with the account.
@@ -75,8 +75,7 @@ impl ItemPathStatus {
     }
 }
 
-/// The person's answer for the removals in a folder shared with the account that wait for one
-/// (`docs/design/shared-folders.md` §3.11).
+/// The person's answer for the removals in a folder shared with the account that wait for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemovalsAnswer {
     /// They are sent to the owner's drive.

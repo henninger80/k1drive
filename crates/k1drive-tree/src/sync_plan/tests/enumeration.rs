@@ -469,12 +469,12 @@ fn shortened_name() -> String {
     crate::make_shown_name(&long_names()[0], None, None).into_string().expect("a shown name is text")
 }
 
-/// Whether `items` are rows the rules of the rows allow (`docs/design/sync.md` §2.3): on each side an
-/// item's directory exists there and is a directory, and no item is above itself; the
-/// folder shows one item per name in a directory; the cloud has one item per name and own
-/// name in a directory, the names compared as they were given: of two names that fold to one
-/// and are not the same bytes the cloud is the judge, and a listing that has ended may name
-/// both; two own names shown under one name are two items until a listing numbers one.
+/// Whether `items` are rows the rules of the rows allow: on each side an item's directory exists
+/// there and is a directory, and no item is above itself; the folder shows one item per name in a
+/// directory; the cloud has one item per name and own name in a directory, the names compared as
+/// they were given: of two names that fold to one and are not the same bytes the cloud is the
+/// judge, and a listing that has ended may name both; two own names shown under one name are two
+/// items until a listing numbers one.
 fn keep_the_rules_of_the_rows(items: &[Item]) -> bool {
     let by_id: BTreeMap<LocalItemId, &Item> = items.iter().map(|item| (item.local_item_id, item)).collect();
     let sides: [fn(&Item) -> Option<&ItemVersion>; 2] = [|item| item.local.as_ref(), |item| item.cloud.as_ref()];

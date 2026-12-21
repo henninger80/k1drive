@@ -1,6 +1,6 @@
 //! What became of a request whose answer was lost, or refused in a way its own earlier
-//! try explains: the second of the two causes no listing shows (`docs/design/sync.md`
-//! §7.3, `docs/design/writes.md` §4.5). The step adopts what it finds.
+//! try explains: the second of the two causes of a refusal that no listing shows (the first is
+//! an upload session's empty file, `name_holders`). The step adopts what it finds.
 //!
 //! **State owned:** none. The record of a request that changes the cloud is the store's
 //! (`k1drive_tree::RequestRecord`, the table `request_records`): written by the step
@@ -189,15 +189,14 @@ fn decide_failed_read(error: CloudError) -> FailedRead {
 /// request names (`found`: the item read, none when the cloud has none there) and what the
 /// store says of what was found. Pure. A new item made with an id the step asked for is
 /// read by that id: found, the request went through, as nothing else has the id; not
-/// found, it did not (`docs/design/google-drive.md` §3.2). A file found so with another
-/// content than was sent was changed since by another client: never committed as what was
-/// sent, it is `NameHeld`, as a file of the name with another content is. Without one, a new item is the
-/// step's own only when no row is bound to it, a file only when it is not the empty file of
-/// an upload session of this folder besides, and a directory only when it is empty besides
-/// (`child_count` is 0; a count that is not given counts as not empty): the step's own
-/// request made an empty directory, and one with something in it is another client's of
-/// the same name that no listing brought yet, whose content no row knows — adopted, an
-/// unguarded removal would take it. Such a directory is `NameHeld`, and the plan merges
+/// found, it did not. A file found so with another content than was sent was changed since by
+/// another client: never committed as what was sent, it is `NameHeld`, as a file of the name with
+/// another content is. Without one, a new item is the step's own only when no row is bound to it, a
+/// file only when it is not the empty file of an upload session of this folder besides, and a
+/// directory only when it is empty besides (`child_count` is 0; a count that is not given counts as
+/// not empty): the step's own request made an empty directory, and one with something in it is
+/// another client's of the same name that no listing brought yet, whose content no row knows —
+/// adopted, an unguarded removal would take it. Such a directory is `NameHeld`, and the plan merges
 /// the two rows once a listing brought it with what is in it. A move went through when the
 /// item is in `parent` under `name` as the cloud spells both, a web link's name with the
 /// extension the folder shows it under; a content when the item holds `sent_hash`

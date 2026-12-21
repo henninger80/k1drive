@@ -1,5 +1,13 @@
 //! What a service declares of itself ([`CloudCapabilities`]), as typed cases the common code
-//! decides by (`docs/design/cloud-services.md` §4).
+//! decides by.
+//!
+//! Two differences between the services are no capability, on purpose. A write's precondition is
+//! held in the request where the service can (OneDrive), and by a read just before the write where
+//! it cannot (Google Drive): no decision of the plan differs, as every commit writes only if the
+//! rows still hold what it was planned from, and what differs is a moment in which another
+//! client's change can be overwritten, a limit of that service (limitations log F306). An item with
+//! no content of its own is a web link, which the implementation gives. Nor is the access mode a
+//! capability: a read-only account asks for the service's read-only scope, where it has one.
 //!
 //! **State owned:** none; a service's constant.
 //!
@@ -25,8 +33,9 @@ pub enum NameRule {
     /// One item per name, as the fold folds names.
     Unique(NameFold),
     /// Any number of items under one name, and two names are one only byte for byte: Google
-    /// Drive's. A second item of a name is shown under a duplicate number
-    /// (`docs/design/google-drive.md` §6).
+    /// Drive's. A second item of a name is shown under a duplicate number. Folded as OneDrive
+    /// folds, `Makefile` and `makefile` made here would clash, and one be renamed to a conflict
+    /// copy for a clash Google never has.
     NotUnique,
 }
 

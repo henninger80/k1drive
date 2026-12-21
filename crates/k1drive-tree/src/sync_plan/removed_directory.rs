@@ -16,9 +16,8 @@
 //! ([`ItemStore::can_directory_removal_be_sent`](crate::ItemStore::can_directory_removal_be_sent)).
 //!
 //! The removal of a shortcut's directory removes the shortcut alone, from the account's files,
-//! and nothing of the shared folder it points to, which is its owner's
-//! (`docs/design/shared-folders.md` §3.5): it is sent whatever the cloud has
-//! below it, and what is below is forgotten with it
+//! and nothing of the shared folder it points to, which is its owner's:
+//! it is sent whatever the cloud has below it, and what is below is forgotten with it
 //! ([`decide_shortcut_removal`](crate::sync_plan::removed_directory::decide_shortcut_removal)).
 //! A directory of the account's files that holds a shortcut takes the shortcut alone too: what
 //! the shared folder has that was never shown keeps no removal of the directory from being sent.
@@ -152,11 +151,10 @@ impl ItemBelowRemovedDirectory {
 }
 
 /// The rows of `below`, all the rows say the cloud has below a directory, but for the inside of
-/// its files: what the cloud has below a file, at any depth, and the folder never showed
-/// (`docs/design/cloud-services.md` §6.4.1). The file is among `below` and stands for it: shown,
-/// removed here or never shown, as the file is; a removal of the directory takes it with the
-/// file. An item the folder showed that the cloud moved there is asked of as any. In the order
-/// given.
+/// its files: what the cloud has below a file, at any depth, and the folder never showed. The file
+/// is among `below` and stands for it: shown, removed here or never shown, as the file is; a
+/// removal of the directory takes it with the file. An item the folder showed that the cloud moved
+/// there is asked of as any. In the order given.
 pub(crate) fn leave_out_inside_of_files<R: Borrow<Item>>(below: &[R]) -> Vec<&Item> {
     let rows = || below.iter().map(Borrow::borrow);
     let files: HashSet<LocalItemId> = rows().filter(|row| row.kind == ItemKind::File).map(|row| row.local_item_id).collect();

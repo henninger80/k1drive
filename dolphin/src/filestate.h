@@ -21,23 +21,21 @@ inline constexpr char StateAttribute[] = "user.k1drive.state";
 inline constexpr char RootAttribute[] = "user.k1drive.root";
 /// "Always keep on this device": the mount answers it on every item a pin
 /// holds for -- the pinned file or folder and everything below it, but an
-/// item excepted from a folder's pin (`docs/design/pinning.md`): `1`, and
-/// `partial` on a folder with such an exception below it. The item's own
-/// answer is the whole of it: nothing above or below the item is read.
+/// item excepted from a folder's pin: `1`, and `partial` on a folder with
+/// such an exception below it. The item's own answer is the whole of it:
+/// nothing above or below the item is read.
 inline constexpr char PinAttribute[] = "user.k1drive.pin";
 /// Written by the daemon on an item with changes waiting to be uploaded
-/// (an unsent change, `docs/design/writes.md` §7): "pending", "uploading" or "blocked";
-/// removed once the upload is committed.
+/// (an unsent change): "pending", "uploading" or "blocked"; removed once the
+/// upload is committed.
 inline constexpr char SyncAttribute[] = "user.k1drive.sync";
 /// Answered by the mount on a shortcut's directory, a folder shared with the
-/// account (`docs/design/shared-folders.md` §4): "write", "read", or
-/// "unknown" until the access is read.
+/// account: "write", "read", or "unknown" until the access is read.
 inline constexpr char SharedAttribute[] = "user.k1drive.shared";
 
 /// What `user.k1drive.state` says. A folder's says what is below it, at any
 /// depth: `hydrating` while a file below it is being downloaded, else
-/// `online-only` while a file below it is not on disk, else `hydrated`
-/// (`docs/design/desktop.md` §11.1).
+/// `online-only` while a file below it is not on disk, else `hydrated`.
 enum class ItemState {
     /// A regular file or a directory with no `user.k1drive.state`: not in
     /// OneDrive (yet).
@@ -84,12 +82,12 @@ enum class Pin {
     Partial,
 };
 
-/// Following the design (`docs/design/desktop.md` §11.1): the shape says
-/// whether everything is on disk -- a check -- or not -- a cloud --, and the
-/// green fill whether a pin holds: whole, or with something below excepted.
-/// The syncing glyph for an item moving between states, for one pinned but
-/// not yet downloaded and for one waiting to be uploaded; an error sign for
-/// one whose upload is blocked. A folder shows the same by what is below it.
+/// The shape says whether everything is on disk -- a check -- or not -- a
+/// cloud --, and the green fill whether a pin holds: whole, or with something
+/// below excepted. The syncing glyph for an item moving between states, for
+/// one pinned but not yet downloaded and for one waiting to be uploaded; an
+/// error sign for one whose upload is blocked. A folder shows the same by
+/// what is below it.
 enum class Emblem {
     None,
     Cloud,
