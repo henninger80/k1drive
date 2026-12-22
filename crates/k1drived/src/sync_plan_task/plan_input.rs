@@ -19,6 +19,7 @@
 //! **Tested without the rest**, over a store in memory:
 // test: the_unsent_that_will_not_be_sent_by_themselves_are_the_refused_for_good_those_the_check_left_and_what_waits_for_them
 // test: the_count_the_account_waits_for_leaves_out_what_will_not_be_sent_by_itself
+// test: a_name_the_cloud_refuses_and_a_removal_not_answered_for_are_not_waited_for
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -190,19 +191,52 @@ fn describe_item(row: &Item, quiet_time: i64, now: i64, drive: &dyn CloudDrive) 
 
 /// How many of the unsent items `plan` was given will not be sent by themselves: those the
 /// check at start left (`WaitReason::StartUpCheck`), those the cloud refuses for good as
-/// they are (a wait for the user, with a refusal kept in `memories`), and those that wait
-/// for such an item (a file made in a directory the cloud refuses), however long the chain.
-/// A refusal for lack of space is not among them: a read of the quota ends it. Nor is any
-/// other wait for the user — a file held open, a name the cloud cannot hold, the cloud full.
-/// Pure.
+/// they are (a wait for the user, with a refusal kept in `memories`), those that wait for
+/// something that does not end by itself ([`does_wait_for_user_end_by_itself`]: a name the
+/// cloud cannot hold, a shared folder its owner made view-only), and those that wait for such
+/// an item (a file made in a directory the cloud refuses), however long the chain. Pure.
 pub(crate) fn count_unsent_not_to_send(input: &SyncPlanInput, plan: &SyncPlan, memories: &BTreeMap<LocalItemId, ItemMemory>) -> u64 {
     let waits: BTreeMap<LocalItemId, &WaitReason> = plan.waits.iter().map(|wait| (wait.item, &wait.reason)).collect();
     let is_not_to_send = |item: LocalItemId| match find_wait_end(&waits, item) {
         Some((_, WaitReason::StartUpCheck)) => true,
-        Some((refused, WaitReason::User(_))) => memories.get(&refused).is_some_and(|memory| memory.refusal.is_some()),
+        Some((refused, WaitReason::User(reason))) => !does_wait_for_user_end_by_itself(reason) || memories.get(&refused).is_some_and(|memory| memory.refusal.is_some()),
         Some((_, WaitReason::AnotherItem(_) | WaitReason::ItemNotGiven(_) | WaitReason::Time { .. } | WaitReason::RunningStep | WaitReason::Listing | WaitReason::ItemsInDirectoryNotGiven(_))) | None => false,
     };
     input.items.iter().filter(|item| item.unsent_since.is_some() && is_not_to_send(item.local_item_id)).count() as u64
+}
+
+/// Whether a wait for the user (`WaitReason::User`) for `reason` ends with nobody doing anything
+/// about the item: the program that holds the file open closes it, a read of the quota finds
+/// space, the first listing of a shared folder is made. What waits for the person, or for the
+/// owner of a shared folder, does not: a kept wish for read-only never waits for it. Pure.
+fn does_wait_for_user_end_by_itself(reason: &Reason) -> bool {
+    match reason {
+        Reason::OpenForWriting | Reason::WaitingForSpace | Reason::TooBig(_) | Reason::BeingChecked => true,
+        // Tried again at a time: the plan answers these with `WaitReason::Time`.
+        Reason::Quota
+        | Reason::OwnerFull
+        | Reason::Locked
+        | Reason::NotFound
+        | Reason::Changed
+        | Reason::ChangedAgain
+        | Reason::Hash
+        | Reason::Paused
+        | Reason::SessionOpen
+        | Reason::SessionEnded
+        | Reason::NameHeld
+        | Reason::QuietTime
+        | Reason::Network
+        | Reason::LocalIo
+        | Reason::Store
+        | Reason::Failed => true,
+        Reason::NameCharacters | Reason::NameSpaces | Reason::NameReserved | Reason::NameNotUtf8 | Reason::TooLarge => false,
+        Reason::Forbidden | Reason::Refused(_) | Reason::NotAllowed(_) | Reason::Blocked | Reason::NotReadOnDisk => false,
+        // A shared folder its owner made view-only, one the account has no consent for, one that
+        // cannot be reached or listed, a directory the cloud does not get, a removal not answered for.
+        Reason::SharedReadOnly | Reason::NotGranted | Reason::Parent | Reason::RemovalNotConfirmed => false,
+        // A reason in no table: nothing says that it ends.
+        Reason::Other(_) => false,
+    }
 }
 
 /// The task's tries that the rows still say: reads the row of every item a kept try was
