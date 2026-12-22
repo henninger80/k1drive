@@ -129,6 +129,7 @@ impl AccountService {
                     s.state = SignInState::SignedOut;
                 }
                 s.clear_error();
+                s.waiting_sign_in = Some(session.generation);
             });
             (attempt, told, session.generation)
         };
@@ -147,6 +148,7 @@ impl AccountService {
             Ok((tokens, browser)) => self.commit_app_registration(generation, registration, oauth, tokens, browser).await,
             Err(failure) => self.abort_app_registration_change(generation, AppRegistrationFailure::Failed(failure), None).await,
         }
+        self.end_sign_in_wait(generation);
     }
 
     /// The change of registration, once its token response is in: taken only for the drive
@@ -232,6 +234,9 @@ impl AccountService {
             s.registration_changes += 1;
             s.state = SignInState::SignedIn;
             s.clear_error();
+            // Nothing waits for this sign-in any more: the mode's note is said with the change,
+            // not after the account's info is read.
+            s.waiting_sign_in = None;
         });
         drop(session);
         if let Some(browser) = browser {
