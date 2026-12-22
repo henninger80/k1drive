@@ -71,7 +71,7 @@ fn a_closure_reads_one_moment_though_the_writer_commits_meanwhile() {
         .read_items(|reader| {
             let before = root_names(reader);
             let late = make_file(&mut writer, ROOT, "b");
-            Ok((before, root_names(reader), reader.count_items()?.shown, reader.find_item(late)?))
+            Ok((before, root_names(reader), reader.find_item_totals()?.shown, reader.find_item(late)?))
         })
         .unwrap();
     assert_eq!(before, ["a"]);
@@ -280,7 +280,8 @@ fn the_counts_tell_what_cloud_has_what_is_shown_and_what_cannot_be_shown() {
     let mut store = store_with_parts_not_shown();
     make_file(&mut store, ROOT, "made-here");
     let counts = store.item_store().reader().count_items().unwrap();
-    assert_eq!(counts, ItemCounts { in_cloud: 8, shown: 3, cannot_be_shown: 5, pinned: counts.pinned }, "the vault with the three below it, and the file; an item below two parts once");
+    let totals = store.item_store().reader().find_item_totals().unwrap();
+    assert_eq!((totals.in_cloud, totals.shown, counts.cannot_be_shown), (8, 3, 5), "the vault with the three below it, and the file; an item below two parts once");
     assert_eq!(TreeStore::in_memory().unwrap().item_store().reader().count_items().unwrap(), ItemCounts::default());
 }
 
@@ -332,7 +333,7 @@ fn what_is_inside_a_file_is_neither_listed_nor_counted_as_not_shown() {
     let items = store.item_store();
     let reader = items.reader();
     let counts = reader.count_items().unwrap();
-    assert_eq!((counts.in_cloud, counts.cannot_be_shown), (17, 6), "the notebook with no page, two files beside the other notebook, and the vault with a file and a notebook in it");
+    assert_eq!((reader.find_item_totals().unwrap().in_cloud, counts.cannot_be_shown), (17, 6), "the notebook with no page, two files beside the other notebook, and the vault with a file and a notebook in it");
     assert_eq!(
         reader.list_items_not_shown(None, 10).unwrap(),
         [
@@ -572,4 +573,18 @@ fn the_shown_directories_are_read_the_root_first_bounded_and_past_rows_with_no_p
     assert_eq!(list(&mut store, None, 3), shown[..3], "never more than the limit");
     assert_eq!(list(&mut store, Some(d1), 2), shown[2..]);
     assert_eq!(list(&mut store, Some(d3), 1), []);
+}
+
+/// A file shown as the cloud has it does not differ; one with a new version in the cloud, and
+/// one made here and not sent, do; an item the store has no row of is none of them.
+#[test]
+fn of_the_items_asked_those_that_differ_are_the_unsent_and_those_changed_in_the_cloud() {
+    let mut store = store_with_listed_root();
+    let agreed = show_listed_file(&mut store, "A", "R", "a", "h-a");
+    let changed = show_listed_file(&mut store, "C", "R", "c", "h-c");
+    write_listing_of_changes(&mut store, &[listed_file("C", "R", "c", (5, "h-c2"), "e-C2")]);
+    let unsent = make_file(&mut store, ROOT, "u");
+    let asked = [agreed, changed, unsent, LocalItemId::new(9999)];
+    let differing = store.read_items(move |reader| reader.list_differing(&asked)).unwrap();
+    assert_eq!(differing, [changed, unsent].into());
 }

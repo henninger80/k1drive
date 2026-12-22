@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use k1drive_tree::{ActivityKind, ActivityRow, ConflictRow, LocalItemId, PinnedFilesToDownload};
+use k1drive_tree::{ActivityKind, ActivityRow, ConflictRow, ItemVersions, LocalItemId};
 
 use super::*;
 use crate::mount::item_fixture::ItemFixture;
@@ -25,8 +25,6 @@ struct TaskFixture {
     unsent_counts: Arc<Mutex<Vec<u64>>>,
     last_unsent_count: tokio::sync::watch::Sender<Option<u64>>,
     after_folder_steps: Arc<tokio::sync::Notify>,
-    /// How often the task asked for `LocalBytes` to be measured again.
-    local_space_kicks: Arc<AtomicU64>,
     /// How often the task asked its reader of the quota.
     quota_read_count: Arc<AtomicUsize>,
     /// What the task's reader of the free space answers, in bytes: plenty, until a test
@@ -58,7 +56,6 @@ impl TaskFixture {
         };
         let last_unsent_count = tokio::sync::watch::Sender::new(None);
         let quota_read_count = Arc::new(AtomicUsize::new(0));
-        let local_space_kicks = Arc::new(AtomicU64::new(0));
         let transfer_ends = TransferEnds::default();
         let unsent_count_report = {
             let (unsent_counts, last_unsent_count) = (Arc::clone(&unsent_counts), last_unsent_count.clone());
@@ -98,19 +95,15 @@ impl TaskFixture {
             marks_announcer,
             after_folder_steps: Some(Arc::clone(&after_folder_steps)),
             unsent_count_report,
-            local_space_kick: {
-                let local_space_kicks = Arc::clone(&local_space_kicks);
-                Arc::new(move || {
-                    local_space_kicks.fetch_add(1, Ordering::SeqCst);
-                })
-            },
             free_space_reader: {
                 let free_space = Arc::clone(&free_space);
                 Arc::new(move || *free_space.lock().unwrap())
             },
             free_space_reserve_reader: Arc::new(|| disk_space::count_reserve_bytes(10)),
         });
-        TaskFixture { fixture, task, state, marks_calls, unsent_counts, last_unsent_count, after_folder_steps, local_space_kicks, quota_read_count, free_space, transfer_ends, _fake_onedrive: fake_onedrive }
+        // The store's totals reach the state as the mount's build has them do.
+        crate::status::store_totals::StoreTotals::new(state.clone()).watch(&fixture.store, Some(4096), fixture.folder()).expect("the store is watched");
+        TaskFixture { fixture, task, state, marks_calls, unsent_counts, last_unsent_count, after_folder_steps, quota_read_count, free_space, transfer_ends, _fake_onedrive: fake_onedrive }
     }
 
     fn upload_queue(&self) -> UploadQueueStatus {
@@ -266,49 +259,234 @@ fn the_status_is_published_after_a_plan_and_after_a_settled_round_and_the_marks_
     assert!(task_fixture.marks_calls.lock().unwrap().iter().all(|(items, _)| !items.contains(&listed)), "a step towards the folder changes no sync mark");
     // The step towards the folder that showed the listed file nudged the thumbnail filler.
     assert!(futures_util::FutureExt::now_or_never(task_fixture.after_folder_steps.notified()).is_some());
-    // Every plan asked for `LocalBytes` to be measured again.
-    let (kicks, plans) = (task_fixture.local_space_kicks.load(Ordering::SeqCst), task.plan_count.load(Ordering::SeqCst));
-    assert!(plans > 0 && kicks >= plans, "{kicks} kicks for {plans} plans");
 }
 
-/// What is left to download of the pinned files is published with the plan whose reading
-/// counted them: all of them as soon as they are pinned, before any step ran, and none
-/// once the content landed. A stopped sync shows none.
+/// The round's three cases: a cause other than a finished step, or a settled step that changed
+/// something, makes a plan; finished steps that changed nothing go on with the steps left, or
+/// sleep with none — but make the next batch's plan when it is due, whatever steps are left.
 #[test]
-fn the_pinned_files_to_download_are_published_with_the_plan_that_counted_them() {
+fn a_round_makes_a_plan_goes_on_or_sleeps_by_its_causes_its_steps_and_the_read_of_the_queue() {
+    let finished: BTreeSet<WakeCause> = [WakeCause::StepFinished].into();
+    let nothing = SettledSteps::default();
+    let (changed, planned_meanwhile) = (SettledSteps { has_change: true, ..SettledSteps::default() }, SettledSteps { is_plan_made_since_start: true, ..SettledSteps::default() });
+    let cases = [
+        (BTreeSet::new(), &nothing, 0, false, RoundDecision::MakePlan),
+        ([WakeCause::PinnedFileLanded].into(), &nothing, 5, false, RoundDecision::MakePlan),
+        ([WakeCause::StepFinished, WakeCause::ListingPageWritten].into(), &nothing, 5, false, RoundDecision::MakePlan),
+        (finished.clone(), &changed, 5, false, RoundDecision::MakePlan),
+        (finished.clone(), &planned_meanwhile, 0, false, RoundDecision::MakePlan),
+        (finished.clone(), &nothing, 5, false, RoundDecision::GoOnWithLastPlan),
+        (finished.clone(), &nothing, 5, true, RoundDecision::MakePlan),
+        (finished.clone(), &nothing, 0, false, RoundDecision::Sleep),
+        (finished, &nothing, 0, true, RoundDecision::MakePlan),
+    ];
+    for (causes, settled, steps_left, is_next_batch_due, decision) in cases {
+        assert_eq!(decide_round(&causes, settled, steps_left, is_next_batch_due), decision, "{causes:?} {settled:?} {steps_left} {is_next_batch_due}");
+    }
+}
+
+#[test]
+fn files_that_wait_for_space_are_looked_up_at_events_and_changes_and_not_at_landings_alone() {
+    let changed = SettledSteps { has_change: true, ..SettledSteps::default() };
+    let landed = SettledSteps { is_landings_alone: true, ..SettledSteps::default() };
+    let finished: BTreeSet<WakeCause> = [WakeCause::StepFinished].into();
+    assert!(!may_files_have_left_queue(&BTreeSet::new(), &SettledSteps::default()), "a time reached");
+    assert!(!may_files_have_left_queue(&finished, &landed), "the next batch after landings");
+    assert!(may_files_have_left_queue(&finished, &changed), "a step changed something: a file removed here for the cloud");
+    assert!(may_files_have_left_queue(&[WakeCause::StepFinished, WakeCause::UserAnswered].into(), &landed), "a pin taken off meanwhile");
+}
+
+/// Pinned files read a hundred at a time, downloaded by the runners' stand-in, which lands each
+/// at once: a plan per batch of the queue, not one per file, and every file lands.
+#[test]
+fn the_pinned_files_download_in_batches_of_the_queue_and_not_with_a_plan_each() {
+    let (plans, batches) = download_pinned_files(&TaskFixture::new());
+    assert!((batches..=batches + 3).contains(&plans), "{plans} plans for {batches} batches of the queue");
+}
+
+/// While the folder is read-only, the upload of a new file here is a step left that the hold
+/// keeps from starting: the next batch of the queue does not wait for it, and the pinned files
+/// download a plan per batch all the same.
+#[test]
+fn a_step_left_that_is_held_holds_no_batch_of_the_queue() {
+    let task_fixture = TaskFixture::new();
+    let mine = task_fixture.fixture.make_own_file("mine.txt", b"mine").local_item_id;
+    task_fixture.fixture.sending_holds.set_folder_read_only(true);
+    let (plans, batches) = download_pinned_files(&task_fixture);
+    assert!((batches..=batches + 3).contains(&plans), "{plans} plans for {batches} batches of the queue");
+    assert_eq!(task_fixture.task.parts.published_plan.find_answer(mine), Some(ItemAnswer::Planned(StepClass::Content)), "its upload was planned");
+    assert!(task_fixture.fixture.find_item(mine).expect("shown").unsent_since.is_some(), "and kept from starting: the file is not sent");
+}
+
+/// A hundred pinned files of 9 or 10 bytes first in the queue, a read of it, and one of a byte
+/// after them, with 5 bytes free beyond the reserve: no download of the first read fits, and the
+/// reads go on past it to the small file, which lands; the hundred others are said to wait for
+/// space, although the read that gave the small file its step had 99 of them.
+#[test]
+fn a_read_of_the_queue_whose_every_download_waits_for_space_holds_not_the_files_after_it() {
     let task_fixture = TaskFixture::new();
     let (fixture, task) = (&task_fixture.fixture, &task_fixture.task);
-    let published = || task_fixture.state.get().transfers.pinned_files_to_download;
-    let files = |items: &[LocalItemId], bytes: u64| PinnedFilesToDownload { items: Arc::new(items.iter().copied().collect()), bytes };
-    // As a round does with the causes it was woken by: noted, then the plan made and published.
-    let plan_and_publish_for = |causes: &[WakeCause]| {
-        task.missing_pinned_files.note_wake_causes(&causes.iter().copied().collect());
-        fixture.runtime().block_on(async {
-            let round = task.make_plan(task.gather_daemon_facts()).await.expect("the store is read");
-            task.publish_round(&round, None).await;
-        })
-    };
-    let plan_and_publish = || plan_and_publish_for(&[]);
-    let directory = fixture.show_cloud_directory("kept");
-    let first = fixture.show_cloud_file("kept/a.txt", b"theirs").local_item_id;
-    let second = fixture.show_cloud_file("kept/b.txt", b"theirs too").local_item_id;
-    plan_and_publish();
-    assert_eq!(published(), PinnedFilesToDownload::default(), "nothing is pinned");
+    let directory = fixture.show_cloud_directory("big");
+    fixture.show_cloud_files("big", 100);
+    let small = fixture.show_cloud_file("small.txt", b"s");
+    for cloud_item in [directory.cloud_item.clone(), small.cloud_item.clone()] {
+        let cloud_item = cloud_item.expect("bound");
+        fixture.write_rows(move |store| store.set_pin(&cloud_item, true));
+    }
+    assert_eq!(task_fixture.state.get().transfers.pinned_queue.count, 101);
+    *task_fixture.free_space.lock().unwrap() = Some(disk_space::count_reserve_bytes(10) + 5);
+    fixture.sending_holds.set_listing_ended();
+    let stop = CancellationToken::new();
+    fixture.runtime().block_on(async {
+        let running = tokio::spawn(Arc::clone(task).run(stop.clone()));
+        task_fixture.wait_for_state("the small file landed", |snapshot| snapshot.transfers.pinned_queue.count == 100).await;
+        assert_eq!(task_fixture.state.get().transfers.disk_space_shortage.map(|shortage| shortage.count), Some(100), "the others wait for space, read by two plans");
+        stop.cancel();
+        running.await.expect("the loop returns at the stop");
+    });
+    assert_eq!(fixture.find_item(small.local_item_id).expect("shown").content_presence, k1drive_tree::ContentPresence::OnDisk);
+}
 
+/// A hundred and one pinned files, none of which fits, by the runtime's clock, which passes the waits at
+/// once: while the disk stays full a check of the space makes no plan and what is said stays,
+/// and an event makes one plan and not a pass over the queue; a file unpinned is said no more; with space freed, the next check has every file land.
+#[test]
+fn a_check_of_the_space_makes_a_plan_only_when_a_download_that_waits_fits() {
+    let task_fixture = TaskFixture::new();
+    let (fixture, task) = (&task_fixture.fixture, &task_fixture.task);
+    let directory = fixture.show_cloud_directory("big");
+    fixture.show_cloud_files("big", 100);
+    let alone = fixture.show_cloud_file("alone.txt", b"does not fit");
+    let set_pin = |item: &k1drive_tree::Item, is_pinned: bool| {
+        let cloud_item = item.cloud_item.clone().expect("bound");
+        fixture.write_rows(move |store| store.set_pin(&cloud_item, is_pinned));
+    };
+    set_pin(&directory, true);
+    set_pin(&alone, true);
+    *task_fixture.free_space.lock().unwrap() = Some(disk_space::count_reserve_bytes(10) + 5);
+    fixture.sending_holds.set_listing_ended();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().expect("a runtime");
+    let stop = CancellationToken::new();
+    let running = runtime.spawn(Arc::clone(task).run(stop.clone()));
+    let wait_until = |what: &str, is_reached: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        runtime.block_on(async {
+            while !is_reached() {
+                assert!(began.elapsed() < Duration::from_secs(60), "never {what}: {:?}", task_fixture.state.get().transfers);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    };
+    let count_waiting = || task_fixture.state.get().transfers.disk_space_shortage.map(|shortage| shortage.count);
+    let find_check = || crate::panic::lock(&task.space_waits).find_check();
+    let pass_a_check = || {
+        let due = find_check().expect("a download waits");
+        fixture.now.store(due, Ordering::SeqCst);
+        wait_until("checked", &|| find_check() != Some(due));
+    };
+
+    wait_until("said of all", &|| count_waiting() == Some(101));
+    pass_a_check();
+    let plans = task.plan_count.load(Ordering::SeqCst);
+    pass_a_check();
+    assert_eq!((task.plan_count.load(Ordering::SeqCst), count_waiting()), (plans, Some(101)), "the disk is full still");
+
+    fixture.sync_plan_wake.wake(WakeCause::ListingEnded);
+    wait_until("planned for the event", &|| task.plan_count.load(Ordering::SeqCst) > plans);
+    pass_a_check();
+    assert_eq!((task.plan_count.load(Ordering::SeqCst), count_waiting()), (plans + 1, Some(101)), "one plan, and no pass over a queue that waits whole");
+
+    set_pin(&alone, false);
+    fixture.sync_plan_wake.wake(WakeCause::UserAnswered);
+    wait_until("let go of the unpinned file", &|| count_waiting() == Some(100));
+
+    *task_fixture.free_space.lock().unwrap() = Some(u64::MAX);
+    pass_a_check();
+    wait_until("landed", &|| task_fixture.state.get().transfers.pinned_queue.count == 0);
+    assert_eq!(count_waiting(), None);
+    stop.cancel();
+    runtime.block_on(running).expect("the loop returns at the stop");
+}
+
+/// Pins a directory of 600 files in the cloud and runs the loop until each of them landed:
+/// how many plans it made, and how many batches of the queue the files are.
+fn download_pinned_files(task_fixture: &TaskFixture) -> (u64, u64) {
+    const FILES: usize = 600;
+    let (fixture, task) = (&task_fixture.fixture, &task_fixture.task);
+    let directory = fixture.show_cloud_directory("kept");
+    fixture.show_cloud_files("kept", FILES);
     let cloud_item = directory.cloud_item.clone().expect("bound");
     fixture.write_rows(move |store| store.set_pin(&cloud_item, true));
-    plan_and_publish_for(&[WakeCause::UserAnswered]);
-    assert_eq!(published(), files(&[first, second], 16), "both, though no step ran");
+    assert_eq!(task_fixture.state.get().transfers.pinned_queue.count, FILES as u64);
+    fixture.sending_holds.set_listing_ended();
+    let stop = CancellationToken::new();
+    fixture.runtime().block_on(async {
+        let running = tokio::spawn(Arc::clone(task).run(stop.clone()));
+        task_fixture.wait_for_state("every pinned file landed", |snapshot| snapshot.transfers.pinned_queue.count == 0).await;
+        stop.cancel();
+        running.await.expect("the loop returns at the stop");
+    });
+    (task.plan_count.load(Ordering::SeqCst), FILES as u64 / 100)
+}
 
-    // During a pause a program read the first, and it landed: the plan it woke finds it on the disk.
-    fixture.sending_holds.set_paused(Some(None));
-    fixture.write_rows(move |store| store.item_store().set_content_presence(first, k1drive_tree::ContentPresence::OnDisk));
-    plan_and_publish_for(&[WakeCause::PinnedFileLanded]);
-    assert_eq!(published(), files(&[second], 10), "one landed");
-    fixture.write_rows(move |store| store.item_store().set_content_presence(second, k1drive_tree::ContentPresence::OnDisk));
-    plan_and_publish_for(&[WakeCause::PinnedFileLanded]);
-    assert_eq!(published(), PinnedFilesToDownload::default());
-    assert!(!task.missing_pinned_files.is_reader_asked(), "and the reader is asked no more");
+/// A new file here whose name a pinned file being downloaded holds in OneDrive (`a.txt`,
+/// `A.TXT`) waits for that file, and the plan made once its step ended decides it: that landing
+/// makes a plan, where another landing alone makes none.
+#[test]
+fn a_landing_another_item_waits_for_makes_a_plan() {
+    let task_fixture = TaskFixture::new();
+    let (fixture, task) = (&task_fixture.fixture, &task_fixture.task);
+    let held = fixture.show_cloud_file("a.txt", b"theirs");
+    let alone = fixture.show_cloud_file("b.txt", b"theirs too");
+    for file in [&held, &alone] {
+        let cloud_item = file.cloud_item.clone().expect("bound");
+        fixture.write_rows(move |store| store.set_pin(&cloud_item, true));
+        assert!(fixture.running_steps.begin(TaskFixture::running_step(file.local_item_id, StepClass::Download, 0, 6)));
+    }
+    let claimant = fixture.make_own_file("A.TXT", b"mine").local_item_id;
+    fixture.sending_holds.set_listing_ended();
+    let run = fixture.runtime();
+    run.block_on(async {
+        let round = task.make_plan(task.gather_daemon_facts(None)).await.expect("the store is read");
+        task.publish_round(&round, None).await;
+    });
+    task.plan_count.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(task.parts.published_plan.find_answer(claimant), Some(ItemAnswer::Waiting(WaitReason::AnotherItem(held.local_item_id))), "it waits for the file that holds its name");
+
+    let landed = |file: &k1drive_tree::Item| {
+        fixture.write_rows({
+            let id = file.local_item_id;
+            move |store| store.item_store().set_content_presence(id, k1drive_tree::ContentPresence::OnDisk)
+        });
+        let ended = EndedStep { step: SyncStep::Folder(FolderStep::DownloadContent { item: ItemVersions::of(file) }), outcome: StepOutcome::Written { events: Vec::new() }, plan_count_at_start: 0 };
+        run.block_on(task.settle_steps(vec![ended]))
+    };
+    assert_eq!(landed(&alone), SettledSteps { is_landings_alone: true, ..SettledSteps::default() }, "a landing alone: no plan for it");
+    assert!(landed(&held).is_plan_made_since_start, "the claimant is decided by the plan made once the step ended");
+}
+
+/// A file whose new version in OneDrive a listing wrote after the file's landing and before its
+/// step ended — the plan made for that listing gave it no step, its download running —: its
+/// landing makes a plan, which gives it its step, where another landing alone makes none.
+#[test]
+fn a_landing_of_a_file_changed_since_makes_a_plan() {
+    let task_fixture = TaskFixture::new();
+    let (fixture, task) = (&task_fixture.fixture, &task_fixture.task);
+    let [changed, alone] = ["c.txt", "d.txt"].map(|name| fixture.show_cloud_file(name, b"theirs"));
+    fixture.sending_holds.set_listing_ended();
+    let run = fixture.runtime();
+    let land = |file: &k1drive_tree::Item| {
+        let id = file.local_item_id;
+        fixture.write_rows(move |store| store.item_store().set_content_presence(id, k1drive_tree::ContentPresence::OnDisk));
+        EndedStep { step: SyncStep::Folder(FolderStep::DownloadContent { item: ItemVersions::of(file) }), outcome: StepOutcome::Written { events: Vec::new() }, plan_count_at_start: 0 }
+    };
+    let ended = land(&changed);
+    fixture.list_cloud_file("c.txt", b"changed in OneDrive");
+    let settled = run.block_on(task.settle_steps(vec![ended]));
+    assert!(settled.has_change && !settled.is_landings_alone, "a version written since its landing: a plan is made, {settled:?}");
+    let ended = land(&alone);
+    assert_eq!(run.block_on(task.settle_steps(vec![ended])), SettledSteps { is_landings_alone: true, ..SettledSteps::default() }, "a landing alone: no plan for it");
 }
 
 fn event(fixture: &ItemFixture, kind: ActivityKind, path: &str) -> ActivityRow {
@@ -395,7 +573,7 @@ fn a_refresh_forgets_what_was_not_allowed_and_another_wake_keeps_it() {
     fixture.runtime().block_on(async {
         // What the next plan has of the file: whether its step is planned, and what it waits for.
         let plan_file = async || {
-            let round = task.make_plan(task.gather_daemon_facts()).await.expect("the store is read");
+            let round = task.make_plan(task.gather_daemon_facts(None)).await.expect("the store is read");
             let wait = round.plan.waits.iter().find(|wait| wait.item == id).map(|wait| wait.reason.clone());
             (round.plan.steps.iter().any(|step| step.local_item_id() == id), wait)
         };
@@ -443,28 +621,28 @@ fn a_download_that_would_not_leave_the_free_space_kept_is_held_and_said() {
     let ids = |steps: &[SyncStep]| steps.iter().map(SyncStep::local_item_id).collect::<Vec<_>>();
     let id = LocalItemId::new;
 
-    let (to_start, held) = task.hold_downloads_for_space(planned(), &[]);
-    assert_eq!((ids(&to_start), ids(&held)), (vec![id(5), id(6), id(7)], vec![]), "plenty is free");
+    let choice = task.hold_downloads_for_space(planned(), &[]);
+    assert_eq!((ids(&choice.steps), ids(&choice.held), choice.is_every_download_held), (vec![id(5), id(6), id(7)], vec![], false), "plenty is free");
     assert_eq!(task_fixture.state.get().transfers.disk_space_shortage, None);
 
     *task_fixture.free_space.lock().unwrap() = Some(12 * GB);
-    let (to_start, held) = task.hold_downloads_for_space(planned(), &[]);
-    assert_eq!((ids(&to_start), ids(&held)), (vec![id(5), id(7)], vec![id(6)]));
+    let choice = task.hold_downloads_for_space(planned(), &[]);
+    assert_eq!((ids(&choice.steps), ids(&choice.held), choice.is_every_download_held), (vec![id(5), id(7)], vec![id(6)], false));
     let snapshot = task_fixture.state.get();
     assert_eq!(snapshot.transfers.disk_space_shortage, Some(DiskSpaceShortage { count: 1, bytes: 5 * GB, free_space: 12 * GB, reserve: 10 * GB }));
     let (trouble, _) = crate::status::snapshot::running_trouble(&snapshot).expect("a trouble of the folder");
     assert_eq!(trouble, "1 file kept on this device waits for disk space: 5.0 GiB to download, 12.0 GiB free, 10 GiB stay free");
 
     let running = [TaskFixture::running_step(LocalItemId::new(5), StepClass::Download, 0, GB)];
-    let (to_start, held) = task.hold_downloads_for_space(planned(), &running);
-    assert_eq!((ids(&to_start), ids(&held)), (vec![id(5), id(7)], vec![id(6)]), "the one that runs is not asked, and the last still fits beside it");
+    let choice = task.hold_downloads_for_space(planned(), &running);
+    assert_eq!((ids(&choice.steps), ids(&choice.held)), (vec![id(5), id(7)], vec![id(6)]), "the one that runs is not asked, and the last still fits beside it");
     let running = [TaskFixture::running_step(LocalItemId::new(9), StepClass::Download, 0, 2 * GB)];
-    let (_, held) = task.hold_downloads_for_space(planned(), &running);
-    assert_eq!(ids(&held), vec![id(5), id(6), id(7)], "a download that runs takes the two");
+    let choice = task.hold_downloads_for_space(planned(), &running);
+    assert_eq!((ids(&choice.held), choice.is_every_download_held), (vec![id(5), id(6), id(7)], true), "a download that runs takes the two");
 
     *task_fixture.free_space.lock().unwrap() = Some(40 * GB);
-    let (_, held) = task.hold_downloads_for_space(planned(), &[]);
-    assert_eq!(ids(&held), Vec::new());
+    let choice = task.hold_downloads_for_space(planned(), &[]);
+    assert_eq!(ids(&choice.held), Vec::new());
     assert_eq!(task_fixture.state.get().transfers.disk_space_shortage, None);
 }
 

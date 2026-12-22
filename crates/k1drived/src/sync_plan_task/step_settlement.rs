@@ -74,6 +74,8 @@
 // test: every_event_of_a_step_is_logged_as_its_contract_says
 // test: an_upload_ends_by_what_came_of_its_step_case_by_case
 // test: a_step_of_an_item_removed_meanwhile_keeps_nothing
+// test: a_landing_alone_is_a_download_written_with_nothing_else_kept_or_asked
+// test: a_download_not_written_that_counted_no_try_is_one_its_file_is_read_again_for
 //!
 //! **How an upload ended** (`decide_upload_outcome`), what `Transfers.UploadEnded` says of
 //! a step that sent content, follows from the same outcome and its settlement: what only the
@@ -84,7 +86,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use k1drive_dbus::TransferOutcome;
-use k1drive_tree::{ActivityKind, ActivityRow, FactStanding, FailedTryStanding, ItemVersions, LocalItemId, CloudStep, Reason, Refusal, RefusedVersion, RowRefusal, RowRefusalReason, SpaceRefusal, SyncStep, TakenName, TreeError, TreeStore};
+use k1drive_tree::{ActivityKind, ActivityRow, FactStanding, FailedTryStanding, FolderStep, ItemVersions, LocalItemId, CloudStep, Reason, Refusal, RefusedVersion, RowRefusal, RowRefusalReason, SpaceRefusal, SyncStep, TakenName, TreeError, TreeStore};
 
 use super::local_step_tries::{LocalStep, LocalStepTries};
 use crate::sync_parts::step_outcome::{RowsChangedFollowUp, StepEvent, StepFailure, StepObstacle, StepOutcome, StepRefusal};
@@ -412,6 +414,44 @@ pub(crate) fn has_changed_anything(outcome: &StepOutcome, settlement: &StepSettl
         || settlement.local_step_tries != LocalStepTriesChange::Nothing
         || settlement.cycle != CycleRequest::None
         || settlement.hold.is_some()
+}
+
+/// Whether `step`, ended as `outcome` and settled as `settlement`, is the landing of a
+/// download and nothing more: a `DownloadContent` written, with nothing written to the step
+/// memory, no try of the task's but its own forgotten, no cycle asked for and no hold set, of a
+/// file no item waits for (`waited_for`: the items the last plan answered another item waits
+/// for, `PublishedPlan::list_items_waited_for`) and that did not change since it landed
+/// (`changed_since`: those whose row differs after the landing, `ItemReader::list_differing`).
+/// It changes nothing another item's plan is made from — its file is on disk, out of the queue
+/// of the pinned files to download, and needs no step again —, so the plan's task makes no
+/// plan for it (`decide_round`): with thousands of pinned files downloading, a plan per
+/// landing would read the queue at every file.
+///
+/// A plan made while the file downloaded, or after its landing's commit and before its step
+/// ended, gave the file no step, its step running: such a plan can have left another item
+/// waiting for it (a new file here whose name the file holds in the cloud, `name_contest`; a
+/// directory removed in the cloud that still shows it), or been made for a new version of the
+/// file in the cloud, or for a change of it here, written after the landing. Each of those
+/// landings is no landing alone, and the plan made once its step ended decides. Pure.
+pub(crate) fn is_landing_alone(step: &SyncStep, outcome: &StepOutcome, settlement: &StepSettlement, waited_for: &BTreeSet<LocalItemId>, changed_since: &BTreeSet<LocalItemId>) -> bool {
+    !waited_for.contains(&step.local_item_id())
+        && !changed_since.contains(&step.local_item_id())
+        && matches!(step, SyncStep::Folder(FolderStep::DownloadContent { .. }))
+        && matches!(outcome, StepOutcome::Written { .. })
+        && settlement.memory.is_empty()
+        && matches!(settlement.local_step_tries, LocalStepTriesChange::Nothing | LocalStepTriesChange::Forgotten)
+        && settlement.cycle == CycleRequest::None
+        && settlement.hold.is_none()
+}
+
+/// Whether `step`, ended as `outcome` and settled as `settlement`, is a download whose file
+/// is to be read again by the next plan: a `DownloadContent` that was not written and counted
+/// no try (the cloud's throttle, its rows changed while it ran, open for writing). The plan's
+/// next read of the queue begins at its file (`PinnedCursor::come_back_to`): the reads went on
+/// past it while it ran. One that counted a try comes back when its try comes due
+/// (`LocalStepTries::list_downloads_due`): read before, it would only be passed over. Pure.
+pub(crate) fn is_download_left(step: &SyncStep, outcome: &StepOutcome, settlement: &StepSettlement) -> bool {
+    matches!(step, SyncStep::Folder(FolderStep::DownloadContent { .. })) && !matches!(outcome, StepOutcome::Written { .. }) && settlement.local_step_tries == LocalStepTriesChange::Nothing
 }
 
 /// How many tries of `step` failed so far: what its next wait is computed from. For a step

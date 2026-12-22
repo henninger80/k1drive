@@ -318,3 +318,53 @@ fn every_event_of_a_step_is_logged_as_its_contract_says() {
     logged.reverse();
     assert_eq!(logged, rows, "what the log holds");
 }
+
+/// A download written is a landing alone; one that also asks for a cycle, sets a hold or
+/// counts a try, one of a file another item waits for or that changed since it landed, any
+/// other step written, and a download that was not written, are not.
+#[test]
+fn a_landing_alone_is_a_download_written_with_nothing_else_kept_or_asked() {
+    let download = SyncStep::Folder(FolderStep::DownloadContent { item: not_unsent(2) });
+    let written = StepOutcome::Written { events: Vec::new() };
+    let landed = decide_step_settlement(&download, &written, 0, NOW);
+    let none = BTreeSet::new();
+    let is_landing_alone = |step: &SyncStep, outcome: &StepOutcome, settlement: &StepSettlement| is_landing_alone(step, outcome, settlement, &none, &none);
+    assert!(is_landing_alone(&download, &written, &landed));
+    assert!(!super::is_landing_alone(&download, &written, &landed, &[id(2)].into(), &none), "another item waits for it: the plan made once it ended decides that item");
+    assert!(super::is_landing_alone(&download, &written, &landed, &[id(3)].into(), &none), "it waits for another");
+    assert!(!super::is_landing_alone(&download, &written, &landed, &none, &[id(2)].into()), "it changed since it landed: the plan made once it ended gives it its step");
+    assert!(super::is_landing_alone(&download, &written, &landed, &none, &[id(3)].into()), "another changed");
+    assert!(has_changed_anything(&written, &landed), "it was written: what counts as a change stays as it is");
+
+    for settlement in [
+        StepSettlement { cycle: CycleRequest::Changes, ..landed.clone() },
+        StepSettlement { hold: Some(SendingHold::SignedOut), ..landed.clone() },
+        StepSettlement { local_step_tries: LocalStepTriesChange::FailedTry { reason: Reason::LocalIo, next_try_at: Some(NOW + 1) }, ..landed.clone() },
+        StepSettlement { memory: vec![MemoryWrite::FailedTry { reason: Reason::Network, next_try_at: None }], ..landed.clone() },
+    ] {
+        assert!(!is_landing_alone(&download, &written, &settlement), "{settlement:?}");
+    }
+    let failed = StepOutcome::Failed(StepFailure::Disk { errno: 28, path: "/folder/report".into() });
+    assert!(!is_landing_alone(&download, &failed, &decide_step_settlement(&download, &failed, 0, NOW)), "a try counted");
+    let rows_changed = StepOutcome::RowsChanged(RowsChangedFollowUp::Nothing);
+    assert!(!is_landing_alone(&download, &rows_changed, &decide_step_settlement(&download, &rows_changed, 0, NOW)), "its rows changed while it ran");
+    let shown = SyncStep::Folder(FolderStep::TakeCloudContent { item: not_unsent(2) });
+    assert!(!is_landing_alone(&shown, &written, &decide_step_settlement(&shown, &written, 0, NOW)), "another step towards the folder");
+}
+
+/// A download that ended without landing and counted no try has its file read again: a
+/// throttle, its rows changed, open for writing. One that counted a try waits for it to come
+/// due; a download written, and another step not written, are not read again.
+#[test]
+fn a_download_not_written_that_counted_no_try_is_one_its_file_is_read_again_for() {
+    let download = SyncStep::Folder(FolderStep::DownloadContent { item: not_unsent(2) });
+    let is_download_left = |step: &SyncStep, outcome: StepOutcome| super::is_download_left(step, &outcome, &decide_step_settlement(step, &outcome, 0, NOW));
+    for outcome in [StepOutcome::Refused(StepRefusal::Throttled { retry_after: None }), StepOutcome::RowsChanged(RowsChangedFollowUp::Nothing), StepOutcome::NotRun(StepObstacle::OpenForWriting)] {
+        assert!(is_download_left(&download, outcome.clone()), "{outcome:?}");
+    }
+    assert!(!is_download_left(&download, StepOutcome::Failed(StepFailure::Disk { errno: 28, path: "/folder/report".into() })), "a try counted: read when it comes due");
+    assert!(!is_download_left(&download, StepOutcome::Refused(StepRefusal::Transient { detail: String::new() })), "a try counted: read when it comes due");
+    assert!(!is_download_left(&download, StepOutcome::Written { events: Vec::new() }), "landed");
+    let shown = SyncStep::Folder(FolderStep::TakeCloudContent { item: not_unsent(2) });
+    assert!(!is_download_left(&shown, StepOutcome::Refused(StepRefusal::Throttled { retry_after: None })), "not a download");
+}
