@@ -168,10 +168,9 @@ pub(crate) struct StandingSendingHolds {
     pub(crate) paused_until: Option<Option<i64>>,
     pub(crate) is_signed_out: bool,
     /// Why the account may not write to the cloud now, as the account says it; `None` when
-    /// it may. As `SendingHolds::set_writes_refusal` takes it. Computed by the owner with
-    /// the same function its watcher of the account sets it by afterwards
-    /// (`account_folder::folder_lifecycle::mode::decide_account_holds`), from the account's snapshot read
-    /// when the start begins.
+    /// it may. As `SendingHolds::set_writes_refusal` takes it. What the folder's drive
+    /// says when the start begins (`DriveAvailability::writes_refusal`), as the owner's watcher of the
+    /// account sets it afterwards.
     pub(crate) writes_refusal: Option<WritesRefusal>,
 }
 
@@ -188,7 +187,7 @@ pub(crate) struct FolderStartInput {
     /// channel's for its next try ends at one.
     pub(crate) proxy: watch::Receiver<ProxySetting>,
     /// The drive `config.toml` recorded for the account, and the one the account's token
-    /// was last seen to reach (`AccountSnapshot::live_drive`, read from the cloud at a
+    /// was last seen to reach (`DriveAvailability::live_drive`, read from the cloud at a
     /// sign-in; none before the first): for the check at start.
     pub(crate) recorded_drive: Option<DriveId>,
     pub(crate) account_drive: Option<DriveId>,
@@ -234,7 +233,7 @@ pub(crate) struct FolderStartInput {
     pub(crate) take_down_report: TakeDownReport,
     /// Called by the plan's task after every published plan with how many changes are
     /// unsent and will be sent by themselves (`SyncPlanTaskParts::unsent_count_report`, which says what is left out): the owner tells the account
-    /// (`FolderAccount::tell_unsent_count`), which may show the count and wait for 0 with
+    /// (`FolderDrive::tell_unsent_count`), which may show the count and wait for 0 with
     /// a switch to read-only. It must not block.
     pub(crate) unsent_count_report: Arc<dyn Fn(u64) + Send + Sync>,
     /// What the folder keeps from an earlier sync; `None` at the folder's first start and
@@ -277,7 +276,7 @@ pub(crate) enum StartRefusal {
     /// the owner of the folder's state starts the folder again when the account changes
     /// (its sign-in, its profile read): its watcher of the account does
     /// (`account_folder::folder_lifecycle::mode::watch_account`, for a sync that is
-    /// `Why::CannotStart` with `StartRefusal::DriveNotKnown`).
+    /// `Why::DriveNotKnown`).
     DriveNotKnown,
     /// The backing directory, the mount or a thread of it.
     Mount(String),

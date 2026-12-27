@@ -42,6 +42,7 @@ pub mod all_files_consent;
 mod app_registration_change;
 pub(crate) mod attempt;
 pub mod cache;
+pub mod folder_drive;
 pub mod grant_request;
 pub mod secret_file_store;
 mod mode;
@@ -49,10 +50,10 @@ pub mod quota;
 pub mod secret;
 mod sign_in;
 pub(crate) use account_trouble::Refused;
-pub(crate) use mode::decide_writes_refusal;
 pub use attempt::UserCode;
 pub(crate) use sign_in::{claim_new, new_account_access, own_registration, signed_in_sentence, NewAccountAccess, NewAccountRegistration};
 pub mod state;
+mod token_facts;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub(crate) mod unowned_token;
@@ -171,11 +172,13 @@ pub struct HeldUnsentChanges {
 /// are left to send, and holding what is unsent here when the switch is made; and that a
 /// quota it read is applied. Nothing is ever
 /// dropped. The account's `FolderLifecycle` answers (`crate::account_folder::folder_lifecycle::mode`).
+/// No method has a default: an implementor that forgot one would have the account give its token
+/// up during an upload, say, and nothing would tell.
 #[async_trait::async_trait]
 pub trait AccountFolder: Send + Sync {
     /// How many changes made here are unsent now and will be sent without the user doing
     /// anything: the count the folder's plan reports
-    /// ([`FolderAccount::tell_unsent_count`]) — every unsent change but those the cloud
+    /// ([`FolderDrive::tell_unsent_count`](folder_drive::FolderDrive::tell_unsent_count)) — every unsent change but those the cloud
     /// refuses for good and those the check at start left. What a switch to read-only
     /// waits for. 0 for an account with no folder.
     async fn count_unsent_to_send(&self) -> u64;
@@ -198,81 +201,10 @@ pub trait AccountFolder: Send + Sync {
     /// again, after [`hold_unsent_changes`](Self::hold_unsent_changes) answered that one
     /// was, until none is. It must hold no door of the folder and wait for nothing: the
     /// folder was switched once, and the account's own wait is the only one.
-    fn has_request_in_flight(&self) -> bool {
-        false
-    }
+    fn has_request_in_flight(&self) -> bool;
     /// The account's quota was just read (`RefreshInfo`): a full cloud, or a file
     /// too big for what was left, is decided again by it.
-    fn quota_read(&self, _quota: &k1drive_cloud::Quota) {}
-}
-
-/// What an account's folder asks of its account (`crate::account_folder`): the one thing the folder
-/// is made with for all of it. The daemon's is the [`AccountService`].
-pub trait FolderAccount: Send + Sync {
-    /// The account's state as published: whether somebody is signed in, the mode it runs
-    /// in, what its sign-in grants, and the drive its token was last seen to reach.
-    fn snapshot(&self) -> state::AccountSnapshot;
-    /// The state as it changes: the folder asks the cloud again at a sign-in.
-    fn changes(&self) -> tokio::sync::watch::Receiver<state::AccountSnapshot>;
-    /// The account's one quota, which the uploads' space check reads and adjusts.
-    fn quota(&self) -> Quota;
-    /// The folder's cycle saw the account's token reach `drive`, which is not the drive
-    /// the folder was listed from.
-    fn drive_seen(&self, drive: &str);
-    /// The folder's plan counted `unsent` unsent changes. For an account whose user asked
-    /// for read-only while changes were unsent: the count shown is this one
-    /// (`AccountSnapshot::read_only_wish`, written here when it changed), and at
-    /// 0 the account switches (`AccountService::switch_to_read_only_when_sent`, in a task
-    /// of its own: this never waits). Nothing for an account that keeps no such wish.
-    /// Called by the folder, from the report it gave its sync
-    /// (`FolderStartInput::unsent_count_report`), after every published plan.
-    fn tell_unsent_count(&self, unsent: u64);
-    /// The account's span (`k1drive_logging::account_span`): the folder's own work is in it, so
-    /// that its lines name the account.
-    fn span(&self) -> tracing::Span;
-}
-
-impl FolderAccount for AccountService {
-    fn snapshot(&self) -> state::AccountSnapshot {
-        self.state.get()
-    }
-
-    fn changes(&self) -> tokio::sync::watch::Receiver<state::AccountSnapshot> {
-        self.state.subscribe()
-    }
-
-    fn quota(&self) -> Quota {
-        self.quota.clone()
-    }
-
-    fn drive_seen(&self, drive: &str) {
-        AccountService::drive_seen(self, drive);
-    }
-
-    fn span(&self) -> tracing::Span {
-        self.span.clone()
-    }
-
-    fn tell_unsent_count(&self, unsent: u64) {
-        let shown = self.state.get().read_only_wish;
-        if shown.is_none() && !self.config.account(&self.id).is_some_and(|account| account.read_only_wanted) {
-            return;
-        }
-        // Written when it changed: every plan says the count, and most say the one before.
-        if shown.is_some_and(|wish| wish.unsent != unsent) {
-            self.state.update(|s| {
-                if let Some(wish) = &mut s.read_only_wish {
-                    wish.unsent = unsent;
-                }
-            });
-        }
-        if unsent == 0 {
-            // In a task of its own: the plan's task, which calls this, never waits for the switch, which waits for it.
-            if let (Some(service), Ok(runtime)) = (self.me.upgrade(), tokio::runtime::Handle::try_current()) {
-                crate::task_start::task_on(&runtime, async move { service.switch_to_read_only_when_sent().await });
-            }
-        }
-    }
+    fn quota_read(&self, quota: &k1drive_cloud::Quota);
 }
 
 /// Serializes sign-in commits, cancellation and sign-out against each other. `generation`
@@ -336,7 +268,7 @@ pub struct AccountService {
     /// Set by `Accounts.Remove`: no sign-in is begun or stored from then on.
     retired: std::sync::atomic::AtomicBool,
     /// The service itself, for the one task it starts from a call that has no `Arc` of it
-    /// (`FolderAccount::tell_unsent_count`). Weak: it keeps nothing alive.
+    /// (`FolderDrive::tell_unsent_count`). Weak: it keeps nothing alive.
     me: Weak<AccountService>,
 }
 
@@ -362,7 +294,7 @@ impl AccountService {
         http: &HttpClient,
     ) -> Arc<Self> {
         let label = config.account(id).map(|a| a.label).unwrap_or_default();
-        // From its entry in `config.toml`, and given to its folder (`FolderAccount::span`).
+        // From its entry in `config.toml`, and given to its folder (`FolderDrive::span`).
         let span = k1drive_logging::account_span(&label);
         let registration = config.app_registration(id);
         let service = config.account(id).map(|a| a.service).unwrap_or_default();
@@ -539,10 +471,11 @@ impl AccountService {
     ///   recorded drive is never trusted on its own);
     /// - its last token carrying `Files.ReadWrite`.
     ///
-    /// Which of them fails is [`decide_writes_refusal`]'s to say, the one rule of it: said in
-    /// `LastError` while the account is signed in. The folder holds its sending by the same rule,
-    /// with `config.toml` as it reads it
-    /// (`crate::account_folder::folder_lifecycle::mode::decide_account_holds`).
+    /// Which of them fails is [`decide_writes_refusal`](mode::decide_writes_refusal)'s to say, the one rule of it: said in
+    /// `LastError` while the account is signed in, and published as
+    /// `AccountSnapshot::writes_refusal`, by which the folder holds its sending: it asks
+    /// `config.toml` nothing by itself. So a file broken by hand while the daemon runs counts from
+    /// the next time this is worked out, at the latest at the token's renewal.
     ///
     /// None of it is said in `LastError` while a sign-in of the account waits
     /// (`AccountSnapshot::waiting_sign_in`).
@@ -568,8 +501,9 @@ impl AccountService {
         let scopes = self.scopes();
         self.state.update(|s| {
             change(s);
-            let refusal = decide_writes_refusal(standing.as_ref(), &s.granted_scopes, &s.live_drive);
+            let refusal = mode::decide_writes_refusal(standing.as_ref(), &s.granted_scopes, &s.live_drive);
             s.mode = if configured == Mode::ReadWrite && refusal.is_none() { Mode::ReadWrite } else { Mode::ReadOnly };
+            s.writes_refusal = refusal.clone();
             let signed_in = s.state == SignInState::SignedIn;
             let why = match refusal {
                 _ if !signed_in || s.waiting_sign_in.is_some() => None,
@@ -585,7 +519,7 @@ impl AccountService {
             // the note goes, and an error said since stays.
             s.set_mode_note(why);
             // What Microsoft holds: a read-only request answered with a token that can write
-            // (`record_granted`) keeps the consent that answer names, though its token is used to
+            // (`read_grant`) keeps the consent that answer names, though its token is used to
             // read only.
             let held = if s.wider_grant.is_empty() { &s.granted_scopes } else { &s.wider_grant };
             s.all_files_consent = all_files_consent::decide_all_files_consent(scopes, s.account_kind, s.mode, held);
@@ -613,38 +547,10 @@ impl AccountService {
     }
 
     /// A token asked for with `asked` turned out valid for `granted`:
-    /// recorded, and the mode worked out again. The token manager calls this after every
+    /// recorded, with the mode worked out by it. The token manager calls this after every
     /// refresh, with its refresh lock held.
     fn note_granted(&self, asked: &str, granted: &str) {
-        self.record_granted(asked, granted);
-        self.recompute_mode();
-    }
-
-    /// Keeps what a token may be used for in the state and in `account.json`: what it was
-    /// granted, but never more than was asked for. A read-only request answered
-    /// with a token that can write — consent Microsoft still holds — is logged, shown in
-    /// `LastError`, and used to read only; `TokenExport` hands such a token to nobody.
-    fn record_granted(&self, asked: &str, granted: &str) {
-        let is_read_only = self.scopes().is_read_only;
-        let wider = is_read_only(asked) && !is_read_only(granted);
-        let usable = if wider { asked } else { granted };
-        if wider {
-            tracing::warn!(
-                "account {:?}: a request for {asked:?} was answered with a token valid for {granted:?}; it is used to read only",
-                self.id
-            );
-        }
-        let mut changed = false;
-        self.state.update(|s| {
-            s.wider_grant = if wider { granted.to_owned() } else { String::new() };
-            if s.granted_scopes != usable {
-                s.granted_scopes = usable.to_owned();
-                changed = true;
-            }
-        });
-        if changed {
-            self.save_cache(|info| info.granted_scopes = usable.to_owned());
-        }
+        self.take_token_facts(&self.read_grant(asked, granted));
     }
 
     /// A folder's cycle saw the account's token reach `drive`, which is not the drive the folder
@@ -652,30 +558,19 @@ impl AccountService {
     /// read-write account turns read-only rather than writing on as before.
     #[tracing::instrument(parent = &self.span, target = "k1drive_account", level = "error", skip_all)]
     pub(crate) fn drive_seen(&self, drive: &str) {
-        self.record_live_drive(drive);
-        self.recompute_mode();
+        self.take_token_facts(&token_facts::TokenFacts::default().with_drive(drive));
     }
 
-    /// The account's token was seen to reach `drive` (`GET /me/drive`): kept in the state and
-    /// in `account.json`. The mode is the caller's to work out again.
-    fn record_live_drive(&self, drive: &str) {
-        let mut changed = false;
-        self.state.update(|s| {
-            if s.live_drive != drive {
-                s.live_drive = drive.to_owned();
-                changed = true;
-            }
-        });
-        if changed {
-            self.save_cache(|info| info.drive_id = drive.to_owned());
-        }
-    }
-
-    /// One read-modify-write of `account.json`, under its lock.
+    /// One read-modify-write of `account.json`, under its lock; nothing is written when `change`
+    /// changes nothing.
     fn save_cache(&self, change: impl FnOnce(&mut AccountInfo)) {
         let _cache = crate::panic::lock(&self.cache_lock);
         let mut info = crate::account::cache::load(&self.cache).unwrap_or_default();
+        let before = info.clone();
         change(&mut info);
+        if info == before {
+            return;
+        }
         if let Err(e) = crate::account::cache::save(&self.cache, &info) {
             tracing::warn!("cannot write the account cache: {e}");
         }

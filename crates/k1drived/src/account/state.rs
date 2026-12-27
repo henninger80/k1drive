@@ -55,7 +55,7 @@ pub struct AccountSnapshot {
     /// read-write and sends them, and switches by itself when none is left
     /// (`AccountService::keep_read_only_wish`). `None` with no such wish, and once the
     /// account is read-only. `recompute_mode`'s to set and to take back; its count is
-    /// `FolderAccount::tell_unsent_count`'s. `Account.ReadOnlyWanted` and
+    /// `FolderDrive::tell_unsent_count`'s. `Account.ReadOnlyWanted` and
     /// `Account.UnsentBeforeReadOnly`: a state of its own, never in `LastError`.
     pub read_only_wish: Option<ReadOnlyWish>,
     /// The app registration the account signs in with: its one copy in memory, set from
@@ -80,6 +80,12 @@ pub struct AccountSnapshot {
     /// `live_drive` is the drive recorded for it. The account's folder follows it
     /// (`crate::account_folder::folder_lifecycle::mode::watch_account`).
     pub mode: Mode,
+    /// Why the account may not write to the cloud though `config.toml` says read-write (or cannot
+    /// be read); `None` when it may, and when the user chose read-only. Signed out it may say
+    /// either: that is a hold of its own, which is shown first. `AccountService::update_with_mode`'s alone to set, in one change with
+    /// `mode`, which is read-only while there is one. `LastError` says it (`mode_note`), and the
+    /// account's folder holds its sending by it.
+    pub writes_refusal: Option<WritesRefusal>,
     /// What the account's last token may be used for: the token response's `scope` (or what
     /// was asked for, when it said nothing), never more than was asked for — see
     /// `wider_grant`. Empty until one came, and after a sign-out.
@@ -116,6 +122,7 @@ impl Default for AccountSnapshot {
             email: String::new(),
             quota: QuotaFigures::default(),
             mode: Mode::ReadOnly,
+            writes_refusal: None,
             granted_scopes: String::new(),
             wider_grant: String::new(),
             live_drive: String::new(),
@@ -166,6 +173,7 @@ impl AccountSnapshot {
         self.wider_grant.clear();
         self.live_drive.clear();
         self.mode = Mode::ReadOnly;
+        self.writes_refusal = None;
         self.read_only_wish = None;
     }
 }

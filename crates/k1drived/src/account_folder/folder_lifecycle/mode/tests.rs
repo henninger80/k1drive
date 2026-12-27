@@ -1,48 +1,13 @@
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use k1drive_cloud::{Quota as CloudQuota, QuotaState};
 
 use super::*;
-use crate::account::state::WritesRefusal;
 use crate::account::AccountFolder;
 use crate::account_folder::folder_lifecycle::staged_folder::{make_folder_lifecycle, make_kept_parts, publish_running_view, read_sync, stage_folder};
 use crate::mount::item_fixture::ItemFixture;
 use crate::sync_parts::running_steps::RunningStep;
-
-/// What of the account holds the folder's sending: signed out for any state but signed in,
-/// and why it may not write by the account's own rule, with `config.toml` as the folder reads
-/// it and the grant and drive of the account's state. A hand edit since the account last
-/// looked counts, and a file that cannot be read fails closed.
-#[test]
-fn what_of_the_account_holds_the_sending_is_its_sign_in_and_the_accounts_rule() {
-    // A read-write account of drive d1 that may write, as its state says.
-    let state = |sign_in: SignInState| AccountSnapshot {
-        state: sign_in,
-        granted_scopes: "Files.ReadWrite User.Read offline_access".into(),
-        live_drive: "d1".into(),
-        ..AccountSnapshot::default()
-    };
-    let standing = |mode: Mode, drive: Option<&str>| WriteStanding { mode, recorded_drive: drive.and_then(crate::config::DriveId::new), service: crate::cloud_service::CloudService::OneDrive };
-    let (read_write, no_drive, other_drive, read_only) =
-        (standing(Mode::ReadWrite, Some("d1")), standing(Mode::ReadWrite, None), standing(Mode::ReadWrite, Some("d2")), standing(Mode::ReadOnly, None));
-    let not_seen_without_writes = AccountSnapshot { granted_scopes: "Files.Read User.Read offline_access".into(), live_drive: String::new(), ..state(SignInState::SignedIn) };
-    // (the state, `config.toml` as the folder reads it, signed out, the refusal)
-    let cases = [
-        (state(SignInState::SignedIn), Some(&read_write), false, None),
-        (state(SignInState::SignedOut), Some(&read_write), true, None),
-        (state(SignInState::SigningIn), Some(&read_write), true, None),
-        (state(SignInState::SignedIn), Some(&read_only), false, None),
-        (state(SignInState::SignedIn), Some(&no_drive), false, Some(WritesRefusal::NoDriveRecorded)),
-        (state(SignInState::SignedIn), Some(&other_drive), false, Some(WritesRefusal::DriveMismatch { live: "d1".into(), recorded: "d2".into() })),
-        (state(SignInState::SignedIn), None, false, Some(WritesRefusal::ConfigUnreadable)),
-        // The account's order: a grant that cannot write is said before a drive not seen yet.
-        (not_seen_without_writes, Some(&read_write), false, Some(WritesRefusal::SignInToWrite)),
-    ];
-    for (snapshot, standing, is_signed_out, refusal) in cases {
-        let holds = decide_account_holds(&snapshot, standing);
-        assert_eq!(holds, AccountHolds { is_signed_out, writes_refusal: refusal }, "{:?} {:?} {:?} {standing:?}", snapshot.state, snapshot.granted_scopes, snapshot.live_drive);
-    }
-}
 
 /// The account switches to read-only while the folder's sync does not run but its mount is
 /// still served: the folder takes the mode, the kept mount takes no change from then on,
@@ -121,6 +86,15 @@ fn the_mode_followed_is_the_accounts_own_whatever_the_caller_woke_with() {
         assert!(!mount.access_mode_switch().is_read_write());
         end_scene(&lifecycle.part, mount).await;
     });
+}
+
+/// A change of the account that leaves the mode as it is takes no write lock: a reader of the folder
+/// does not hold it up.
+#[tokio::test]
+async fn a_mode_the_folder_has_already_is_followed_without_the_write_lock() {
+    let lifecycle = make_folder_lifecycle();
+    let _reader = lifecycle.part.folder.read().await;
+    assert!(lifecycle.part.follow_mode(Mode::ReadOnly).now_or_never().is_some(), "it waits for nobody");
 }
 
 /// A folder that is not up only takes the mode, which its next start applies.
@@ -236,4 +210,31 @@ async fn end_scene(lifecycle: &FolderLifecycle, mount: Arc<crate::mount::ItemMou
     lifecycle.published_folder.send_replace(crate::account_folder::folder_lifecycle::folder::PublishedFolder::default());
     assert!(read_sync(lifecycle, |folder| folder.parts().is_none()).await);
     tokio::task::spawn_blocking(move || drop((kept, mount))).await.unwrap();
+}
+
+/// A folder whose sync waits for a drive to be known is started once the account's state names
+/// one or `config.toml` records one, and is left waiting by any other change of the account.
+#[test]
+fn a_folder_that_waits_for_its_drive_is_started_once_one_is_named_or_recorded() {
+    let fixture = ItemFixture::new();
+    fixture.runtime().block_on(async {
+        let waiting = || Sync::Stopped(Why::DriveNotKnown(crate::account_folder::folder_lifecycle::staged_folder::the_cause()));
+        for is_recorded in [false, true] {
+            let lifecycle = make_folder_lifecycle();
+            stage_folder(&lifecycle.part, &fixture.folder(), waiting(), None).await;
+            let waits = async || read_sync(&lifecycle.part, |folder| matches!(folder.up().map(|up| &up.sync), Some(Sync::Stopped(Why::DriveNotKnown(_))))).await;
+            lifecycle.account.state().update(|s| s.display_name = "Somebody".into());
+            lifecycle.part.follow_account().await;
+            assert!(waits().await, "no drive is known yet");
+
+            let drive = crate::config::DriveId::new("d1").unwrap();
+            match is_recorded {
+                true => drop(lifecycle.account_section.store().record_drive(lifecycle.account_section.account_id(), &drive).unwrap()),
+                false => lifecycle.account.state().update(|s| s.live_drive = "d1".into()),
+            }
+            lifecycle.part.follow_account().await;
+            // The fixture has no drive to sync with, so the start that was tried says something else.
+            assert!(!waits().await, "started, recorded: {is_recorded}");
+        }
+    });
 }

@@ -96,7 +96,7 @@ impl AccountService {
     /// and the folder's first plan with nothing unsent makes the switch), and shown
     /// (`AccountSnapshot::read_only_wish`: `recompute_mode` keeps it while
     /// the wish stands and leaves its count as it is; the count is written by
-    /// `FolderAccount::tell_unsent_count`, which the folder's plan calls after every
+    /// `FolderDrive::tell_unsent_count`, which the folder's plan calls after every
     /// plan). The account's mode does not change. The ONE keeper of the wish is the
     /// account: it holds the token the switch gives up. Called by
     /// [`switch_to_read_only`](Self::switch_to_read_only) under `session`.
@@ -140,7 +140,7 @@ impl AccountService {
         Ok(())
     }
 
-    /// The folder's plan counted nothing unsent (`FolderAccount::tell_unsent_count(0)`): an
+    /// The folder's plan counted nothing unsent (`FolderDrive::tell_unsent_count(0)`): an
     /// account that keeps a wish for read-only switches now, as a forced switch does and
     /// in its order ([`set_mode`](Self::set_mode)): `config.toml`, the mode worked out
     /// again, the folder told and awaited (`AccountFolder::hold_unsent_changes`, which
@@ -316,9 +316,8 @@ impl AccountService {
             .read_drive_id()
             .await
             .map_err(|e| ModeError::Failed(format!("cannot check which drive the token reaches: {e}")))?;
-        self.record_live_drive(live.as_str());
+        self.take_token_facts(&token_facts::TokenFacts::default().with_drive(live.as_str()));
         if drive != live {
-            self.recompute_mode();
             return Err(ModeError::WritesNotAllowed(format!(
                 "the account's token reaches drive {live}, not drive {drive}, which config.toml records \
                  and write_test_drive_ids lists; it is not handed out, and the account runs read-only",

@@ -5,12 +5,10 @@ use crate::cloud_service::ForService;
 use std::sync::Arc;
 
 use crate::account_folder::folder_lifecycle::folder::{Down, Is, Standing, Stopped, Sync, SyncChange, TakeDownTry, Why};
-use crate::account_folder::folder_lifecycle::mode::decide_account_holds;
 use crate::account_folder::sync_settings::pause::decide_paused_until;
 use crate::account_folder::folder_lifecycle::take_down::decide_retry_wait;
 use super::FolderLifecycle;
 use crate::account_folder::SyncError;
-use crate::config::DriveId;
 use crate::status::folder_trouble::FolderTrouble;
 use crate::listing::listing_poller::Schedule;
 use crate::cloud_steps::content_transfer::Limits;
@@ -42,20 +40,18 @@ impl FolderLifecycle {
             let why = format!("{} shows {}, but no drive is configured; it is not synced", root.path.display(), self.service().name());
             return self.refuse_start(stopped, StartRefusal::Mount(why), &root);
         };
-        // What stands of the account now: its sign-in and whether it may write, by the function the watcher of the
-        // account sets them by afterwards; `config.toml` is read off the runtime.
-        let snapshot = self.wiring.account.snapshot();
+        // Whether the drive may be read and changed now, asked inside the change: what the watcher of the account
+        // follows afterwards.
+        let availability = self.wiring.folder_drive.availability();
         let section = &self.wiring.account_section;
-        let standing = section.read_write_standing().await;
-        let account_holds = decide_account_holds(&snapshot, standing.as_ref());
         let standing_holds = StandingSendingHolds {
             paused_until: decide_paused_until(self.sync_settings.running().stop()),
-            is_signed_out: account_holds.is_signed_out,
-            writes_refusal: account_holds.writes_refusal,
+            is_signed_out: availability.read_refusal.is_some(),
+            writes_refusal: availability.writes_refusal,
         };
         let recorded_drive = section.read_drive();
         let drive_record = section.make_drive_record(recorded_drive.as_ref());
-        let (clock, account) = (Arc::clone(&self.wiring.clock), Arc::clone(&self.wiring.account));
+        let (clock, folder_drive) = (Arc::clone(&self.wiring.clock), Arc::clone(&self.wiring.folder_drive));
         // The parts the stopped sync kept, whole: the start has them, or gives them back.
         let kept = stopped.folder_mut().record_mut().and_then(|record| record.kept.parts.take());
         let is_mount_kept = kept.is_some();
@@ -67,8 +63,8 @@ impl FolderLifecycle {
             reachability: Arc::clone(&self.reachability),
             proxy: connection.proxy_changes(),
             recorded_drive,
-            // The drive the account's token was last seen to reach (`AccountSnapshot::live_drive`: read from the cloud at a sign-in), none before the first sign-in: what a start falls back to when neither the store nor `config.toml` names a drive (`decide_check_drive`).
-            account_drive: DriveId::new(snapshot.live_drive.clone()),
+            // The drive the account's token was last seen to reach (`DriveAvailability::live_drive`: read from the cloud at a sign-in), none before the first sign-in: what a start falls back to when neither the store nor `config.toml` names a drive (`decide_check_drive`).
+            account_drive: availability.live_drive,
             drive_record: Some(drive_record),
             neighbours: Some(self.neighbours()),
             source,
@@ -86,11 +82,11 @@ impl FolderLifecycle {
             running: Arc::clone(self.sync_settings.running()),
             thumbnail_cache: paths.thumbnails,
             standing_holds,
-            all_files_consent: snapshot.all_files_consent,
+            all_files_consent: availability.all_files_consent,
             clock: Arc::new(move || clock.now()),
             wanted,
             take_down_report: me.take_down_report(),
-            unsent_count_report: Arc::new(move |unsent| account.tell_unsent_count(unsent)),
+            unsent_count_report: Arc::new(move |unsent| folder_drive.tell_unsent_count(unsent)),
             kept,
             daemon_end: self.daemon_end.clone(),
         };

@@ -70,11 +70,11 @@ impl SyncTasks {
     /// The account signed out: all sending is held (`SendingHolds::set_signed_out`, which
     /// wakes the plan) and uploads stop after their part; no task stops, and the
     /// mount goes on taking changes. Called by the owner's watcher of the
-    /// account (`FolderLifecycle::follow_account`) when the snapshot it applies says signed
+    /// account (`FolderLifecycle::follow_account`) when the folder's drive says signed
     /// out; the same watcher ends the hold ([`release_after_sign_in`]). The plan's task
     /// sets the same hold itself when a step is answered that the account is signed out
     /// (`sync_plan_task`'s settlement), whichever comes first: that hold too is ended by
-    /// the owner's watcher, at the next snapshot that says signed in.
+    /// the owner's watcher, at the account's next change while the drive may be read.
     pub(crate) fn hold_for_sign_out(&self) {
         self.sending_holds.set_signed_out(true);
     }
@@ -100,11 +100,11 @@ impl SyncTasks {
 /// —, then the hold ends (`SendingHolds::set_signed_out(false)`, which wakes the plan) and
 /// the listing is asked for a cycle (`ListingPollHandle::refresh`). Called by the owner's
 /// watcher of the account (`FolderLifecycle::follow_account`) — the ONE that sets and ends
-/// the hold of a sign-out from outside the sync — when the snapshot it applies says
+/// the hold of a sign-out from outside the sync — when the folder's drive says
 /// signed in and the holds say signed out (`SendingHolds::find`), with the store, the
 /// holds and the poll of the running sync (`StartedFolder::store`,
-/// `SyncTasks::sending_holds`, `SyncTasks::poll`). Since one task applies the snapshots
-/// in their order, no hold set from an older snapshot outlives a newer one.
+/// `SyncTasks::sending_holds`, `SyncTasks::poll`). One task alone sets and ends it, and
+/// asks the drive under the folder's lock, so no hold is set from an answer older than the start's.
 pub(crate) async fn release_after_sign_in(store: &Store, sending_holds: &SendingHolds, poll: &ListingPollHandle) {
     if let Err(error) = store.call(|store| store.step_memory().forget_refusals_for(&Reason::Forbidden)).await {
         tracing::warn!("cannot forget what the cloud refused as not allowed: {error}");
