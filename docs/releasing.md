@@ -13,7 +13,7 @@ the scripts it names; the package repository: `scripts/build-package-repository.
 ## Checklist
 
 1. **`main` is ready.** There is no commit for the release: `version` in the root `Cargo.toml` is
-   the release's already, and `docs/release-notes/X.Y.Z.md` has a line for each change
+   the release's already, and `docs/release-notes/X.Y.Z.md` says what the release brings
    ([The version](#the-version), [Writing release notes](#writing-release-notes)). The message of
    the commit to tag carries no `[skip ci]`: GitHub skips a push's workflows by it, and the tag's
    push is a push of that commit. When the last commit of `main` carries it, tag the last one
@@ -148,16 +148,22 @@ by itself; a key that leaks is revoked instead.
 
 The notes are `docs/release-notes/X.Y.Z.md` of the tagged commit; without that file, GitHub lists
 the pull requests merged since the previous tag. The first pull request merged after a release
-makes the file of the version it sets, whole; each later one adds its line. Write them for users, in this
-order. [0.3.0](release-notes/0.3.0.md) is the example.
+makes the file of the version it sets, whole; each later one adds what it brings. Before the tag they
+are read as one text. [0.7.0](release-notes/0.7.0.md) is the example.
 
-1. One line: what the release brings.
+Write them for a person who uses K1Drive and has read none of its issues: what they can do now, in
+plain words, and no list of closed tickets.
+
+1. The main thing the release brings, in two or three sentences, and a picture where one shows it.
+   Its address is the full one, at the tag.
 2. The beta line: K1Drive is a beta, so keep a copy of anything you cannot afford to lose.
-3. `## New`: one line for each new feature, ending with its issue number: `(#330)`.
-4. `## Fixed`: one line for each bug fixed, ending with its issue number.
-5. `Install:` with a link to the user guide's "Install". Use the full GitHub address: the release
-   page is not in the repository, so a relative link does not work there.
-6. A line that thanks the contributors by their GitHub handle: `Thanks to @handle for … (#334).`
+3. A short section for each large feature: what it is for, and how to start.
+4. `## Also new`: the smaller ones, a line each.
+5. `## Fixed`: a line each, as what went wrong for the person.
+6. `## Get it`: how the update comes, and a link to the user guide's "Install". Use the full GitHub
+   address: the release page is not in the repository, so a relative link does not work there.
+7. A line that thanks the contributors by their GitHub handle and says for what.
+8. The issue numbers, in one last line.
 
 ## The version
 
