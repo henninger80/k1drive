@@ -1,6 +1,5 @@
 use zbus::{OwnedObjectPath, Variant};
 
-use k1drive_text::CloudService;
 
 use super::*;
 use crate::app_registration::AppRegistration;
@@ -35,6 +34,43 @@ fn a_signed_in_two_way_account() {
     assert!(data.another_folder && data.remove_enabled && !data.removing);
 }
 
+/// The section of the sign-in: whose it is, and the other drives it is of, which a sign-out takes
+/// along; signed out it still names them. A library says its site and its page.
+#[test]
+fn the_sign_in_names_the_other_drives_it_is_of() {
+    const LIBRARY: &str = "/io/github/kartas39/K1Drive/Accounts/aaaaaaaaaaaa";
+    let mut list = list();
+    let paths: Vec<OwnedObjectPath> = [PATH, LIBRARY].iter().map(|path| OwnedObjectPath::try_from(*path).unwrap()).collect();
+    list.apply_daemon(DaemonEvent::Fetched(Ok(of([("List", Variant::from(paths))]))));
+    for (path, label) in [(PATH, "Work"), (LIBRARY, "Marketing - Documents")] {
+        let record = list.record_mut(path).unwrap();
+        (record.account_available, record.sync_available) = (true, true);
+        let account = &mut record.account;
+        (account.state, account.label, account.email) = (SIGNED_IN.into(), label.into(), "anna@contoso.com".into());
+        account.person = "P1".into();
+    }
+    list.record_mut(LIBRARY).unwrap().account.library = ("Documents".into(), "Marketing".into(), "https://contoso.sharepoint.com/m".into());
+    let data = account_settings(&list, list.record(PATH), "/home/u");
+    assert_eq!((data.signed_in_as.as_str(), data.also_used_by.as_str()), ("Signed in as anna@contoso.com", "SharePoint — Marketing - Documents"));
+    assert!(data.sign_out_asks && data.library.is_empty());
+    let data = account_settings(&list, list.record(LIBRARY), "/home/u");
+    assert_eq!((data.also_used_by.as_str(), data.site.as_str()), ("OneDrive — Work", "Marketing"));
+    assert_eq!((data.library.as_str(), data.library_address.as_str()), ("Documents", "https://contoso.sharepoint.com/m"));
+
+    list.record_mut(LIBRARY).unwrap().account.state = "signed-out".into();
+    let data = account_settings(&list, list.record(PATH), "/home/u");
+    assert!(!data.sign_out_asks && !data.also_used_by.is_empty(), "nothing else stops, and it is still theirs");
+    // Another app registration, or a person not known: a sign-in of its own.
+    list.record_mut(LIBRARY).unwrap().account.registration.client_id = "1234".into();
+    assert_eq!(account_settings(&list, list.record(PATH), "/home/u").also_used_by, "");
+    for path in [PATH, LIBRARY] {
+        let account = &mut list.record_mut(path).unwrap().account;
+        account.registration.client_id.clear();
+        account.person.clear();
+    }
+    assert_eq!(account_settings(&list, list.record(PATH), "/home/u").also_used_by, "");
+}
+
 #[test]
 fn a_switch_under_way_shows_the_mode_asked_for_and_what_it_waits_for() {
     let mut list = list();
@@ -42,7 +78,7 @@ fn a_switch_under_way_shows_the_mode_asked_for_and_what_it_waits_for() {
     record.account.mode = READ_ONLY.into();
     let data = account_settings(&list, list.record(PATH), "/home/u");
     assert!(!data.two_way);
-    assert!(data.two_way_description.ends_with("Turning it on opens your browser once more to allow K1Drive to change your files."));
+    assert!(data.two_way_description.ends_with("Turning it on may open your browser, to allow K1Drive to change your files."));
 
     let record = list.record_mut(PATH).unwrap();
     record.switching_to = READ_WRITE.into();
@@ -62,6 +98,41 @@ fn a_switch_under_way_shows_the_mode_asked_for_and_what_it_waits_for() {
     let data = account_settings(&list, list.record(PATH), "/home/u");
     assert!(!data.two_way && data.read_only_pending && data.read_only_buttons_enabled);
     assert!(data.mode_line.starts_with("Switching to read-only: 2 changes still to send."));
+}
+
+/// SharePoint gave a reason: the switch is off and cannot be used, with the reason under it, whether
+/// two-way sync had been chosen or not.
+#[test]
+fn a_library_sharepoint_keeps_read_only_has_its_switch_off_and_says_why() {
+    let mut list = list();
+    for library_read_only in ["check-out", ""] {
+        let account = &mut list.record_mut(PATH).unwrap().account;
+        account.mode = READ_ONLY.into();
+        account.library_read_only = library_read_only.into();
+        account.two_way_sync_ruled_out_by = "check-out".into();
+        let data = account_settings(&list, list.record(PATH), "/home/u");
+        assert!(!data.two_way && !data.two_way_enabled);
+        assert!(data.two_way_description.starts_with("Not available: the library's owner requires files to be checked out"));
+    }
+    list.record_mut(PATH).unwrap().account.two_way_sync_ruled_out_by.clear();
+    let data = account_settings(&list, list.record(PATH), "/home/u");
+    assert!(!data.two_way && data.two_way_enabled, "it ended, and read-only was chosen");
+}
+
+/// Two-way sync was chosen, and allowed, and the library's rules are not known: the switch stays on, with why nothing
+/// is uploaded, and can be turned off.
+#[test]
+fn a_library_whose_rules_are_not_known_stays_on_two_way_sync_and_says_why() {
+    let mut list = list();
+    let account = &mut list.record_mut(PATH).unwrap().account;
+    account.mode = READ_ONLY.into();
+    account.library_read_only = "not-said".into();
+    let data = account_settings(&list, list.record(PATH), "/home/u");
+    assert!(data.two_way && data.two_way_enabled);
+    assert!(data.two_way_description.starts_with("SharePoint does not say whether this library takes changes"));
+
+    list.record_mut(PATH).unwrap().switching_to = READ_ONLY.into();
+    assert!(!account_settings(&list, list.record(PATH), "/home/u").two_way, "turned off");
 }
 
 #[test]
@@ -92,7 +163,7 @@ fn a_refused_disconnect_is_said_on_its_account() {
     assert!(account_settings(&list, list.record(PATH), "/").removing);
     assert!(!account_settings(&list, list.record(PATH), "/").remove_enabled);
     list.apply_daemon(DaemonEvent::Removed { path, answer: Err("busy".into()) });
-    assert_eq!(account_settings(&list, list.record(PATH), "/").remove_error, "This account was not disconnected: busy");
+    assert_eq!(account_settings(&list, list.record(PATH), "/").remove_error, "This drive was not disconnected: busy");
 }
 
 #[test]
@@ -138,7 +209,7 @@ fn settings_show_the_daemons_choices() {
 fn adding_a_onedrive_shows_its_intro_only_with_none() {
     let mut list = AccountList::new(String::new(), "1", "c");
     assert!(sign_in(&list).intro);
-    list.add_account(CloudService::OneDrive, &AppRegistration::default(), READ_ONLY);
+    list.sign_in(crate::sign_in_wait::SignInRequest::default());
     let data = sign_in(&list);
     assert!(!data.intro && data.adding);
 }

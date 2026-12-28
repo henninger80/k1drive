@@ -99,7 +99,9 @@ impl AccountService {
     /// drive recorded first where none is (the grant is taken only for it), the sign-in pinned
     /// to the account and started by `start` under `session`, a sign-in still waiting given up,
     /// `LastError` cleared; its tokens are awaited in a task of their own. What `start` gave to
-    /// tell the user.
+    /// tell the user. Tokens that `start` has already ([`Attempt::Given`]) are nobody's to wait
+    /// for: the answer comes once they are taken, or `LastError` says why they are not; `Failed`
+    /// when another change of the account took this one's place.
     #[tracing::instrument(parent = &self.span, target = "k1drive_account", level = "error", skip_all)]
     pub(super) async fn begin_grant_request<A>(
         self: &Arc<Self>,
@@ -108,14 +110,14 @@ impl AccountService {
         start: impl AsyncFnOnce(OAuthClient) -> Result<(Attempt, A), SignInFailure>,
     ) -> Result<A, ModeError> {
         let Some(scope) = request.scope(self.scopes(), snapshot.mode == Mode::ReadWrite) else {
-            return Err(ModeError::Failed(format!("{} asks for no consent of its own to reach all files", self.service.name())));
+            return Err(ModeError::Failed(format!("{} asks for no consent of its own to reach all files", self.drive_kind().name())));
         };
         // The sign-in is taken only for the account's recorded drive: with none recorded it
         // could only fail, after the trip through the browser. So the drive is asked for now,
         // and the request refused before any URL when it cannot be recorded.
         if self.config.account(&self.id).is_some_and(|mine| mine.drive_id.is_none()) {
             if let Err(e) = self.learn_drive().await {
-                return Err(ModeError::Failed(format!("{} ({e})", super::drive_not_known(self.service))));
+                return Err(ModeError::Failed(format!("{} ({e})", super::drive_not_known(self.drive_kind()))));
             }
         }
         // Read before the lock: the secret store may prompt the user to unlock it.
@@ -142,7 +144,7 @@ impl AccountService {
             // ends what it started.
             let (attempt, told) = start(self.oauth_client(&snapshot.registration, scope, client_secret))
                 .await
-                .map_err(|failure| ModeError::Failed(failure.said(self.service).to_string()))?;
+                .map_err(|failure| ModeError::Failed(failure.said(self.drive_kind()).to_string()))?;
             // A sign-in still waiting for its tokens gives way to this one.
             session.generation += 1;
             if let Some(previous) = session.cancel.replace(cancel_tx) {
@@ -154,20 +156,29 @@ impl AccountService {
             });
             (attempt, told, session.generation)
         };
+        let is_given = matches!(attempt, Attempt::Given { .. });
         let attempt = SignInAttempt { attempt, cancel: cancel_rx, generation };
-        let this = Arc::clone(self);
-        crate::task_start::task(async move { this.finish_grant_request(request, attempt).await });
+        if is_given {
+            if !self.finish_grant_request(request, attempt).await {
+                return Err(ModeError::Failed(GIVEN_UP.into()));
+            }
+        } else {
+            let this = Arc::clone(self);
+            crate::task_start::task(async move { this.finish_grant_request(request, attempt).await });
+        }
         Ok(told)
     }
 
-    /// The tokens of `request`'s sign-in, and what they lead to.
-    async fn finish_grant_request(&self, request: GrantRequest, attempt: SignInAttempt) {
+    /// The tokens of `request`'s sign-in, and what they lead to: `false` when it was given up
+    /// for another change of the account, and nothing is said of it.
+    async fn finish_grant_request(&self, request: GrantRequest, attempt: SignInAttempt) -> bool {
         let (generation, asked) = (attempt.generation, attempt.attempt.scope());
-        match self.complete_sign_in(attempt).await {
+        let is_ended = match self.complete_sign_in(attempt).await {
             Ok((tokens, browser)) => self.commit_grant_request(request, generation, asked, tokens, browser).await,
             Err(failure) => self.abort_grant_request(request, generation, GrantFailure::Failed(failure), None).await,
-        }
+        };
         self.end_sign_in_wait(generation);
+        is_ended
     }
 
     /// `request`, once its token response is in: only a grant of what it asked
@@ -176,13 +187,14 @@ impl AccountService {
     /// recorded, and only then, for the switch to read-write, `mode = "read-write"` written; the
     /// mode and the consent are worked out again. The consent writes nothing to `config.toml`:
     /// the grant is its one record. Anything else changes nothing but `LastError`. `browser`, a
-    /// sign-in in the browser's, is told which it was; a request that is dropped says nothing.
-    async fn commit_grant_request(&self, request: GrantRequest, generation: u64, asked: &'static str, tokens: TokenResponse, browser: Option<Answer>) {
+    /// sign-in in the browser's, is told which it was; a request that is dropped says nothing, and
+    /// is answered with `false`.
+    async fn commit_grant_request(&self, request: GrantRequest, generation: u64, asked: &'static str, tokens: TokenResponse, browser: Option<Answer>) -> bool {
         let granted = tokens.granted(asked);
         if !request.is_granted(self.scopes(), asked, &granted) {
             return self.abort_grant_request(request, generation, GrantFailure::NotGranted { granted }, browser).await;
         }
-        let SignedIn { tokens, refresh_token, identity } = match attempt::confirm(tokens, self.service, &self.endpoints, &self.http).await {
+        let SignedIn { tokens, refresh_token, identity } = match attempt::confirm(tokens, self.service, self.library.is_some(), &self.endpoints, &self.http).await {
             Ok(signed_in) => signed_in,
             Err(failure) => {
                 let failure = match failure {
@@ -195,11 +207,11 @@ impl AccountService {
         };
         let session = self.session.lock().await;
         if session.generation != generation || self.is_retired() || self.state.get().state != SignInState::SignedIn {
-            return;
+            return false;
         }
         let who = self.who();
         let refusal = match &self.config.current() {
-            Some(config) => grant_refusal(config, &self.id, &identity.drive, &who),
+            Some(config) => grant_refusal(config, &self.id, &identity, &who),
             None => Some(GrantFailure::ConfigUnreadable),
         };
         if let Some(why) = refusal {
@@ -222,10 +234,10 @@ impl AccountService {
         let written = self
             .tokens
             .commit_as(&tokens, asked, || {
-                let facts = self.read_grant(asked, &granted).with_drive(identity.drive.as_str());
+                let facts = self.read_grant(asked, &granted).with_identity(&identity);
                 self.save_token_facts(&facts);
                 // The check again, and the write it allows, in one step.
-                let written = self.config.update(|config| match grant_refusal(config, &self.id, &identity.drive, &who) {
+                let written = self.config.update(|config| match grant_refusal(config, &self.id, &identity, &who) {
                     Some(why) => Err(why),
                     None if request == GrantRequest::Writes => {
                         let mine = config.account_mut(&self.id).expect("checked above");
@@ -251,30 +263,38 @@ impl AccountService {
             return self.abort_grant_request(request, generation, why, browser).await;
         }
         if let Some(browser) = browser {
-            browser.say(&granted_sentence(request, &who, self.service));
+            browser.say(&granted_sentence(request, &who, self.drive_kind()));
         }
         match request {
             GrantRequest::Writes => tracing::info!("the account {:?} is read-write now", self.id),
             GrantRequest::AllFiles => tracing::info!("the account {:?} reaches all files now", self.id),
         }
+        drop(session);
+        self.share_sign_in();
+        true
     }
 
     /// `request`'s sign-in that did not go through: `LastError` says why, and nothing
     /// else changes — the account stays signed in, as it was. Only for the current attempt;
-    /// a cancel says nothing. `browser`, when it still waits for its answer, is told the
+    /// a cancel says nothing, and is answered with `false`. `browser`, when it still waits for its answer, is told the
     /// same.
-    async fn abort_grant_request(&self, request: GrantRequest, generation: u64, failure: GrantFailure, browser: Option<Answer>) {
+    async fn abort_grant_request(&self, request: GrantRequest, generation: u64, failure: GrantFailure, browser: Option<Answer>) -> bool {
         let session = self.session.lock().await;
         if session.generation != generation || failure == GrantFailure::Failed(SignInFailure::Cancelled) {
-            return;
+            return false;
         }
         let trouble = AccountTrouble::Grant { request, failure };
         if let Some(browser) = browser {
-            browser.say(&trouble.said(self.service).to_string());
+            browser.say(&trouble.said(self.drive_kind()).to_string());
         }
         self.state.update(|s| s.set_error(trouble));
+        true
     }
 }
+
+/// What a request with no page to open is refused with when another change of the account, a
+/// switch to read-only or a sign-out, came while it was made.
+const GIVEN_UP: &str = "another change of the account came meanwhile, and this one was given up";
 
 /// What the consent is refused with while the account's kind was not read: it is read with the
 /// account's info, at every start and sign-in.
@@ -290,27 +310,25 @@ fn registration_changed_sentence(request: GrantRequest) -> &'static str {
     }
 }
 
-/// What the browser says once a request of the account `who` of `service` went through.
-fn granted_sentence(request: GrantRequest, who: &str, service: CloudService) -> String {
+/// What the browser says once a request of the account `who`, whose drive is `drive`, went through.
+fn granted_sentence(request: GrantRequest, who: &str, drive: DriveKind) -> String {
     match request {
-        GrantRequest::Writes => format!("{who} can change files in {} now.", service.name()),
+        GrantRequest::Writes => format!("{who} can change files in {} now.", drive.name()),
         GrantRequest::AllFiles => format!("K1Drive can reach files shared with {who} and the organization's libraries now."),
     }
 }
 
-/// Why a request whose sign-in reached `drive` is refused, if it is: the drive must be the
-/// account's own: a sign-in as someone else changes nothing. Nothing else is asked of it. An
+/// Why a request whose sign-in is of `identity` is refused, if it is: it must be of the account
+/// ([`sign_in::decide_sign_in_of`]): a sign-in as someone else changes nothing. Nothing else is asked of it. An
 /// account with no drive recorded (a request records one before its sign-in begins, so only a
 /// `config.toml` that lost it since) has none to compare with, and is told that.
-pub(crate) fn grant_refusal(config: &Config, id: &AccountId, drive: &DriveId, who: &str) -> Option<GrantFailure> {
+pub(crate) fn grant_refusal(config: &Config, id: &AccountId, identity: &attempt::Identity, who: &str) -> Option<GrantFailure> {
     let Some(mine) = config.account(id) else { return Some(GrantFailure::Removed) };
-    let Some(recorded) = &mine.drive_id else {
-        return Some(GrantFailure::DriveNotKnown);
-    };
-    if recorded != drive {
-        return Some(GrantFailure::OtherAccount { who: who.to_owned() });
+    match sign_in::decide_sign_in_of(mine, identity) {
+        SignInOf::NotKnown => Some(GrantFailure::DriveNotKnown),
+        SignInOf::AnotherOne => Some(GrantFailure::OtherAccount { who: who.to_owned() }),
+        SignInOf::TheAccount => None,
     }
-    None
 }
 
 #[cfg(test)]

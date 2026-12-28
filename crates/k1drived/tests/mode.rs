@@ -2,7 +2,7 @@
 //! account may be switched to read-write, whatever `write_test_drive_ids` lists: that list limits
 //! `TokenExport.ReadWrite` alone. Read-only → read-write is written only once the grant arrives; a
 //! cancelled, refused, narrower or foreign sign-in changes nothing; read-write → read-only is a
-//! subset refresh; `TokenExport`'s token stays read-only; a read-write account whose token cannot
+//! refresh, whatever was allowed; `TokenExport`'s token stays read-only; a read-write account whose token cannot
 //! write runs read-only.
 
 mod common;
@@ -15,12 +15,12 @@ use std::time::Duration;
 use common::*;
 use k1drive_dbus::accounts::{AccountProxy, TokenExportProxy};
 use k1drive_dbus::error_name;
+use k1drive_cloud::LibraryReadOnly;
 use k1drive_dbus::testing::TestBus;
 use k1drived::account::state::{ReadOnlyWish, SignInState, WritesRefusal};
-use k1drived::account::{drive_not_known, AccountFolder, AccountService, HeldUnsentChanges};
+use k1drived::account::{drive_not_known, AccountFolder, AccountService, HeldUnsentChanges, ModeError};
 use k1drived::account::folder_drive::FolderDrive;
-use k1drived::cloud_service::CloudService;
-use k1drived::cloud_service::ForService;
+use k1drived::cloud_service::{DriveKind, ForDrive};
 use k1drived::account::cache::AccountInfo;
 use k1drived::config::{AccountId, ConfigError, ConfigStore, DriveId, Mode, Paths};
 use k1drive_oauth::secret::RefreshTokenMemoryStore;
@@ -36,15 +36,24 @@ const READ_WRITE: &str = "Files.ReadWrite User.Read offline_access";
 /// `Files.ReadWrite` (AT2/RT2, drive D1), `narrow-code` grants only `Files.Read` (AT3, D1),
 /// `other-code` is another Microsoft account (AT4, drive D9), and `wide-code` grants
 /// `Files.ReadWrite` whatever was asked (AT5, D1). A refresh answers what it was asked for:
-/// `AT-RW` for `Files.ReadWrite`, `AT-RO` for `Files.Read` — or, `wide`, `AT-WIDE`, which can
+/// `AT-RW` for `Files.ReadWrite` — refused until `rw-code` or `wide-code` allowed it, which the
+/// answer's flag says —, `AT-RO` for `Files.Read` — or, `wide`, `AT-WIDE`, which can
 /// write, for `Files.Read` too.
-async fn mock_read_write(server: &MockServer, wide: bool) {
+async fn mock_read_write(server: &MockServer, wide: bool) -> Arc<AtomicBool> {
+    let is_allowed = Arc::new(AtomicBool::new(false));
+    let allows = Arc::clone(&is_allowed);
     let code = |code: &str, body: serde_json::Value| {
         Mock::given(method("POST"))
             .and(path(TOKEN_PATH))
             .and(body_string_contains("grant_type=authorization_code"))
             .and(body_string_contains(format!("code={code}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .respond_with({
+                let (allows, writes) = (Arc::clone(&allows), matches!(code, "rw-code" | "wide-code"));
+                move |_: &wiremock::Request| {
+                    allows.fetch_or(writes, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(&body)
+                }
+            })
             .with_priority(1)
     };
     code("rw-code", json!({"access_token": "AT2", "expires_in": 3600, "refresh_token": "RT2", "scope": READ_WRITE}))
@@ -80,9 +89,19 @@ async fn mock_read_write(server: &MockServer, wide: bool) {
             .and(body_string_contains("grant_type=refresh_token"))
             .and(body_string_contains(format!("scope={scope}+User.Read")))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .with_priority(1)
+            .with_priority(2)
     };
     refresh("Files.ReadWrite", json!({"access_token": "AT-RW", "expires_in": 3600, "refresh_token": "RT2", "scope": READ_WRITE}))
+        .mount(server)
+        .await;
+    let has_consent = Arc::clone(&is_allowed);
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("scope=Files.ReadWrite+User.Read"))
+        .and(move |_: &wiremock::Request| !has_consent.load(Ordering::SeqCst))
+        .respond_with(never_allowed())
+        .with_priority(1)
         .mount(server)
         .await;
     let read = if wide {
@@ -91,6 +110,25 @@ async fn mock_read_write(server: &MockServer, wide: bool) {
         json!({"access_token": "AT-RO", "expires_in": 3600, "scope": "Files.Read User.Read offline_access"})
     };
     refresh("Files.Read", read).mount(server).await;
+    is_allowed
+}
+
+/// Microsoft's refusal of a scope the person never allowed, or withdrew: AADSTS65001.
+fn never_allowed() -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant", "suberror": "consent_required", "error_codes": [65001]}))
+}
+
+/// The next refresh for `Files.ReadWrite` is answered `answer`, whatever was allowed.
+async fn next_write_refresh(server: &MockServer, answer: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("scope=Files.ReadWrite+User.Read"))
+        .respond_with(answer)
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server)
+        .await;
 }
 
 /// The scope every refresh asked for so far, in order.
@@ -304,11 +342,11 @@ async fn a_switch_to_read_only_asked_while_a_device_code_is_asked_for_ends_that_
 /// Read-only → read-write: the sign-in asks for `Files.ReadWrite`, and nothing is written
 /// until its token response grants it; then the refresh token is the new one, the mode is
 /// written and published, and every refresh asks for `Files.ReadWrite`. `TokenExport.ReadOnly`
-/// still hands out a `Files.Read` token, from a subset refresh; the harness's token can
+/// still hands out a `Files.Read` token, from a refresh of its own; the harness's token can
 /// write. Read-write → read-only needs no sign-in: the next refresh asks for `Files.Read`.
 #[cfg(feature = "dev-tools")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_write_is_written_only_once_the_grant_arrives_and_read_only_is_a_subset_refresh() {
+async fn read_write_is_written_only_once_the_grant_arrives_and_read_only_is_a_refresh() {
     let s = signed_in(&["D1"]).await;
     let url = s.account.set_mode("read-write", false).await.unwrap();
     let query: HashMap<String, String> = url::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
@@ -330,7 +368,7 @@ async fn read_write_is_written_only_once_the_grant_arrives_and_read_only_is_a_su
     assert_eq!(k1drived::account::cache::load(&cache).unwrap().granted_scopes, READ_WRITE, "kept with the account");
 
     assert_eq!(s.export.read_only().await.unwrap(), "AT-RO", "TokenExport's token stays read-only");
-    assert_eq!(refreshes(&s.server).await, vec!["Files.Read User.Read offline_access"]);
+    assert_eq!(refreshes(&s.server).await, vec![READ_WRITE, "Files.Read User.Read offline_access"], "asked first whether it was allowed before");
     assert_eq!(s.export.read_write().await.unwrap(), "AT2");
     s.service.tokens().invalidate().await;
     assert_eq!(s.service.tokens().access_token().await.unwrap(), "AT-RW");
@@ -345,6 +383,100 @@ async fn read_write_is_written_only_once_the_grant_arrives_and_read_only_is_a_su
     let refused = s.export.read_write().await.unwrap_err();
     assert_eq!(error_name(&refused).as_deref(), Some("io.github.kartas39.K1Drive.Error.ModeNotGranted"), "{refused:?}");
     assert_eq!(s.account.state().await.unwrap(), "signed-in");
+}
+
+/// [`signed_in`], switched to read-write in the browser and back to read-only: the person allowed
+/// `Files.ReadWrite`, and the refresh token is RT2.
+async fn allowed_before() -> Setup {
+    let s = signed_in(&[]).await;
+    let url = s.account.set_mode("read-write", false).await.unwrap();
+    simulate_browser(&url, "code=rw-code").await;
+    let account = &s.account;
+    eventually("read-write", || async move { account.mode().await.unwrap() == "read-write" }).await;
+    s.account.set_mode("read-only", false).await.unwrap();
+    assert_eq!((s.configured(), s.account.mode().await.unwrap().as_str()), (Mode::ReadOnly, "read-only"));
+    s
+}
+
+/// An account whose person allowed it to change files before is read-write again with no page and
+/// no code: the mode is written by the time `SetMode` answers, with the refresh token stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_allowed_to_write_before_is_read_write_again_with_no_sign_in() {
+    let s = allowed_before().await;
+    for with_device_code in [false, true] {
+        next_write_refresh(
+            &s.server,
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "AT-RW", "expires_in": 3600, "refresh_token": "RT-NEW", "scope": READ_WRITE})),
+        )
+        .await;
+        if with_device_code {
+            assert_eq!(s.account.set_mode_with_device_code("read-write", false).await.unwrap(), (String::new(), String::new(), 0));
+        } else {
+            assert_eq!(s.account.set_mode("read-write", false).await.unwrap(), "");
+        }
+        assert_eq!((s.configured(), s.account.mode().await.unwrap().as_str()), (Mode::ReadWrite, "read-write"), "made before the answer");
+        assert_eq!((s.refresh_token().as_deref(), s.account.last_error().await.unwrap().as_str()), (Some("RT-NEW"), ""));
+        assert_eq!(s.service.tokens().access_token().await.unwrap(), "AT-RW");
+        s.account.set_mode("read-only", false).await.unwrap();
+    }
+    let asked = s.server.received_requests().await.unwrap();
+    assert!(!asked.iter().any(|request| request.url.path() == DEVICE_CODE_PATH), "no code was asked for");
+}
+
+/// Where Microsoft gives no token to write with, the switch goes to its page as ever, and the
+/// account stays signed in with the refresh token it has: the permission withdrawn, the sign-in
+/// over, an answer that gives less or no refresh token, a server error, no answer in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_microsoft_does_not_give_at_once_goes_to_its_page() {
+    let s = allowed_before().await;
+    let gives = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let answers = [
+        ("withdrawn", never_allowed()),
+        ("the sign-in is over", ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant", "error_description": "AADSTS50173"}))),
+        ("less than asked", gives(json!({"access_token": "AT-RO", "expires_in": 3600, "refresh_token": "RT-NO", "scope": "Files.Read User.Read"}))),
+        ("no refresh token", gives(json!({"access_token": "AT-RW", "expires_in": 3600, "scope": READ_WRITE}))),
+        ("a server error", ResponseTemplate::new(503)),
+        ("no answer in time", gives(json!({"access_token": "AT-RW", "expires_in": 3600, "refresh_token": "RT-NO", "scope": READ_WRITE})).set_delay(Duration::from_secs(12))),
+    ];
+    for (why, answer) in answers {
+        next_write_refresh(&s.server, answer).await;
+        let url = s.account.set_mode("read-write", false).await.unwrap();
+        assert!(url.contains("scope=Files.ReadWrite"), "{why}: {url}");
+        assert_eq!((s.configured(), s.account.mode().await.unwrap().as_str()), (Mode::ReadOnly, "read-only"), "{why}");
+        assert_eq!((s.account.state().await.unwrap().as_str(), s.account.last_error().await.unwrap().as_str()), ("signed-in", ""), "{why}");
+        assert_eq!(s.refresh_token().as_deref(), Some("RT2"), "{why}");
+        s.account.cancel_sign_in().await.unwrap();
+    }
+}
+
+/// Tokens given with no page are taken for the account's own drive alone, as a sign-in's are:
+/// another's change nothing, and `LastError` says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_with_no_sign_in_takes_only_the_accounts_own_drive() {
+    let s = allowed_before().await;
+    let of_another = json!({"access_token": "AT4", "expires_in": 3600, "refresh_token": "RT4", "scope": READ_WRITE});
+    next_write_refresh(&s.server, ResponseTemplate::new(200).set_body_json(of_another)).await;
+    assert_eq!(s.account.set_mode("read-write", false).await.unwrap(), "");
+    assert!(s.account.last_error().await.unwrap().contains("different Microsoft account"));
+    assert_eq!((s.configured(), s.account.mode().await.unwrap().as_str()), (Mode::ReadOnly, "read-only"));
+    assert_eq!(s.refresh_token().as_deref(), Some("RT2"));
+}
+
+/// A switch to read-only asked while Microsoft is still asked whether the account may write has
+/// the last word: the switch to read-write is given up, and says so to whoever asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switch_to_read_only_that_comes_while_microsoft_is_asked_has_the_last_word() {
+    let s = allowed_before().await;
+    let gives = json!({"access_token": "AT-RW", "expires_in": 3600, "refresh_token": "RT-NEW", "scope": READ_WRITE});
+    next_write_refresh(&s.server, ResponseTemplate::new(200).set_body_json(gives).set_delay(Duration::from_millis(500))).await;
+    let service = Arc::clone(&s.service);
+    let switch = tokio::spawn(async move { service.set_mode("read-write", false).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.service.set_mode("read-only", false).await.unwrap();
+    let given_up = switch.await.unwrap().unwrap_err().to_string();
+    assert!(given_up.contains("another change of the account came meanwhile"), "{given_up}");
+    assert_eq!((s.configured(), s.account.mode().await.unwrap().as_str()), (Mode::ReadOnly, "read-only"));
+    assert_eq!((s.refresh_token().as_deref(), s.account.last_error().await.unwrap().as_str()), (Some("RT2"), ""));
 }
 
 /// A switch to read-write that is cancelled, refused in the browser, granted without
@@ -416,7 +548,7 @@ async fn a_switch_of_an_account_with_no_recorded_drive_learns_it_or_is_refused_b
     let config_before = std::fs::read_to_string(s.config().file()).unwrap();
     let refused = s.account.set_mode("read-write", false).await.unwrap_err();
     assert_eq!(error_name(&refused).as_deref(), Some("io.github.kartas39.K1Drive.Error.Failed"), "{refused:?}");
-    assert!(refused.to_string().contains(&drive_not_known(CloudService::OneDrive)), "{refused:?}");
+    assert!(refused.to_string().contains(&drive_not_known(DriveKind::OneDrive)), "{refused:?}");
     assert!(!refused.to_string().contains("different Microsoft account"), "{refused:?}");
     assert_eq!(std::fs::read_to_string(s.config().file()).unwrap(), config_before);
     assert_eq!((s.configured(), s.account.mode().await.unwrap().as_str()), (Mode::ReadOnly, "read-only"));
@@ -676,7 +808,7 @@ async fn the_switch_to_read_only_asks_the_folder_again_while_a_request_is_in_fli
 #[tokio::test]
 async fn a_read_write_account_runs_read_write_only_with_the_grant_for_its_own_drive() {
     const READ: &str = "Files.Read User.Read offline_access";
-    let (sign_in_to_write, drive_not_seen) = (WritesRefusal::SignInToWrite.said(CloudService::OneDrive).to_string(), WritesRefusal::DriveNotSeen.said(CloudService::OneDrive).to_string());
+    let (sign_in_to_write, drive_not_seen) = (WritesRefusal::SignInToWrite.said(DriveKind::OneDrive).to_string(), WritesRefusal::DriveNotSeen.said(DriveKind::OneDrive).to_string());
     let (sign_in_to_write, drive_not_seen) = (sign_in_to_write.as_str(), drive_not_seen.as_str());
     // (granted, drive the token was seen to reach, listed, mode, LastError, next refresh asks)
     let cases = [
@@ -881,7 +1013,7 @@ async fn the_mode_and_the_drive_are_read_together_and_fail_closed() {
 
     std::fs::write(s.config().file(), "this is not [toml\n").unwrap();
     s.account.refresh_info().await.unwrap();
-    assert_eq!(wait_for_error(&s.account, "cannot be read").await, WritesRefusal::ConfigUnreadable.said(CloudService::OneDrive).to_string());
+    assert_eq!(wait_for_error(&s.account, "cannot be read").await, WritesRefusal::ConfigUnreadable.said(DriveKind::OneDrive).to_string());
     assert_eq!(s.account.mode().await.unwrap(), "read-only", "fails closed");
     assert_eq!(s.service.state().get().writes_refusal, Some(WritesRefusal::ConfigUnreadable), "and the folder is told why");
 
@@ -915,4 +1047,75 @@ async fn a_read_write_account_signing_in_as_someone_else_stores_nothing() {
     assert_eq!(s.refresh_token(), None, "nothing stored");
     assert_eq!(s.config().account(&s.id).unwrap().drive_id, DriveId::new("D1"));
     assert_eq!(s.account.mode().await.unwrap(), "read-only");
+}
+
+/// An account added for two-way sync allowed `Files.ReadWrite` alone, and Microsoft refuses it
+/// `Files.Read` (AADSTS65001). Switched to read-only it stays signed in and reads, with nothing said
+/// of it; no read-only token is handed out, and that changes nothing of the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_allowed_only_two_way_sync_reads_on_after_a_switch_to_read_only() {
+    let s = signed_in(&[]).await;
+    let url = s.account.set_mode("read-write", false).await.unwrap();
+    simulate_browser(&url, "code=rw-code").await;
+    let account = &s.account;
+    eventually("read-write", || async move { account.mode().await.unwrap() == "read-write" }).await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .and(body_string_contains("scope=Files.Read+User.Read"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant", "suberror": "consent_required", "error_codes": [65001]})))
+        .with_priority(1)
+        .mount(&s.server)
+        .await;
+    s.account.set_mode("read-only", false).await.unwrap();
+    assert_eq!(s.service.tokens().access_token().await.unwrap(), "AT-RW");
+    assert_eq!(refreshes(&s.server).await.last().unwrap(), READ_WRITE);
+    #[cfg(feature = "dev-tools")]
+    assert!(s.export.read_only().await.is_err(), "its token can write");
+    s.account.refresh_info().await.unwrap();
+    assert_eq!((s.account.state().await.unwrap().as_str(), s.account.mode().await.unwrap().as_str()), ("signed-in", "read-only"));
+    assert_eq!(s.account.last_error().await.unwrap(), "");
+    assert!(s.refresh_token().is_some());
+}
+
+/// A library whose rules are not known, or that takes no changes, is read-write by its mode all the same: the refresh
+/// keeps asking to change files, so that no sign-in is needed later. While SharePoint gives a reason, two-way sync asked
+/// for is refused with it, and read-only is switched to at once, for nothing is being sent; the reason is asked for on.
+#[tokio::test]
+async fn a_library_that_takes_no_changes_keeps_its_grant_and_leaves_two_way_sync_at_once() {
+    let folder = UnsentFolder::with_unsent(2);
+    let f = read_write_account(&folder).await;
+    f.svc
+        .config()
+        .update_account(f.svc.id(), |a| {
+            a.library = Some(k1drived::config::LibraryConfig::default());
+            Ok::<_, ConfigError>(())
+        })
+        .unwrap();
+    f.svc.state().update(|s| s.granted_scopes = "Files.ReadWrite.All User.Read offline_access".to_owned());
+    FolderDrive::drive_seen(&*f.svc, "D2");
+    let now = f.svc.state().get();
+    assert_eq!(now.writes_refusal, Some(WritesRefusal::Library(LibraryReadOnly::NotChecked)));
+    assert_eq!((now.mode, now.mode_note), (Mode::ReadOnly, None), "a state, not an error");
+    assert!(FolderDrive::wants_library_rule(&*f.svc));
+    assert_eq!(f.svc.set_mode("read-write", false).await.unwrap(), "", "no sign-in");
+
+    FolderDrive::library_rule_read(&*f.svc, &Ok(Some(LibraryReadOnly::CheckOut)));
+    assert_eq!(f.svc.state().get().writes_refusal, Some(WritesRefusal::Library(LibraryReadOnly::CheckOut)));
+    assert_eq!(k1drived::account::cache::load(&f.cache()).map(|info| info.library_rule), Some("check-out".into()), "kept over a restart");
+    let refused = Err(ModeError::Failed("the library requires check-out".into()));
+    assert_eq!(f.svc.set_mode("read-write", false).await, refused, "chosen already, and of no use");
+    assert_eq!(f.svc.config().account(f.svc.id()).unwrap().mode, Mode::ReadWrite, "the choice is kept");
+
+    f.svc.set_mode("read-only", false).await.unwrap();
+    assert!(!keeps_wish(&f), "two changes are unsent, and none is waited for");
+    assert_eq!(f.svc.config().account(f.svc.id()).unwrap().mode, Mode::ReadOnly);
+    let now = f.svc.state().get();
+    assert_eq!((now.writes_refusal.clone(), now.find_what_rules_out_two_way_sync()), (None, Some(LibraryReadOnly::CheckOut)));
+    assert_eq!(f.svc.set_mode("read-write", false).await, refused);
+    assert!(FolderDrive::wants_library_rule(&*f.svc), "asked on, for when it ends");
+
+    FolderDrive::library_rule_read(&*f.svc, &Ok(None));
+    let now = f.svc.state().get();
+    assert_eq!((now.mode, now.find_what_rules_out_two_way_sync()), (Mode::ReadOnly, None), "read-only by choice");
+    assert_eq!(now.library_rule, Some(LibraryReadOnly::NotChecked), "the next switch to two-way asks anew");
 }

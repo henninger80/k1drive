@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand};
     arg_required_else_help = true,
     about = "Control the K1Drive daemon",
     after_help = "Choosing the account: a command that acts on one account uses the one --account names, \
-                  else the one K1DRIVE_ACCOUNT names, else the only account there is. With several \
-                  accounts and none named, or a name that fits more than one, it stops and lists them. \
+                  else the one K1DRIVE_ACCOUNT names, else the only account there is, or the only one that is \
+                  no SharePoint library. An email that a OneDrive and libraries share means the OneDrive. With \
+                  several accounts and none named, or a name that fits more than one, it stops and lists them. \
                   `status` and `sync status` show every account when none is named. The commands that take \
                   a path (`sync hydrate`, `dehydrate`, `state`, `pin`, `unpin`, `free`, `open`, `versions`, \
                   `restore-version`) act on the account whose folder holds the path; they, `account list`, \
@@ -18,7 +19,7 @@ use clap::{Parser, Subcommand};
 pub(crate) struct Cli {
     /// The account to act on: its id, its label or its email, as `account list` shows them
     /// (label and email in any case). Without it, K1DRIVE_ACCOUNT; without that, the only
-    /// account there is
+    /// account there is, or the only one that is no SharePoint library
     #[arg(long, global = true, value_name = "ACCOUNT", allow_hyphen_values = true)]
     pub(crate) account: Option<String>,
     /// Print this program's version and commit, then the running daemon's; says so when the
@@ -42,17 +43,26 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         command: SettingsCmd,
     },
+    /// Find the SharePoint document libraries of your organization, and add one as an account
+    Library {
+        #[command(subcommand)]
+        command: LibraryCmd,
+    },
     /// Sign an account that is signed out in again with its Microsoft or Google account
     ///
     /// It adds no account: `account add` does. The sign-in page's address is
     /// printed; it is also opened in the browser with xdg-open, but only when stdout is a
     /// terminal and K1DRIVE_NO_BROWSER is not set. With --device-code the sign-in is on
-    /// any device, with a code, for a OneDrive account alone.
+    /// any device, with a code, for a OneDrive account alone. The other accounts of the same
+    /// person, such as their SharePoint libraries, are signed in with it.
     Login {
         #[arg(long, help = DEVICE_CODE_HELP)]
         device_code: bool,
     },
     /// Sign the account out and delete its stored token
+    ///
+    /// Every other account of the same person, such as their SharePoint libraries, signs out with
+    /// it. `account remove` ends one alone.
     Logout,
     /// Show the account's sign-in state; every account's when there are several and none is
     /// chosen
@@ -71,8 +81,66 @@ pub(crate) enum Cmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum LibraryCmd {
+    /// List the SharePoint sites you follow, or those a text finds, with the libraries of each
+    /// and their addresses
+    ///
+    /// Finds them as the account chosen does. One that may not look for libraries yet signs in
+    /// first, in the browser as `account add` does or with --device-code on any device, asking
+    /// Microsoft for that permission; so does whoever has no account here. An organization may
+    /// let only its administrator grant it: Microsoft then says "Need admin approval".
+    Find {
+        /// What to search for, such as a part of the site's name; without it, the sites followed
+        text: Option<String>,
+        #[command(flatten)]
+        sign_in: LibrarySignIn,
+    },
+    /// Add a library as an account, with a folder of its own on this computer
+    ///
+    /// It signs in as the account chosen does, or first as `library find` does; `account list`
+    /// shows it, and `account remove` removes it. --mode says how it syncs, as for `account add`.
+    Add {
+        /// The library's address, or that of a folder or a file in it, as the browser shows it
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+        /// An empty folder, which shows the library from then on
+        #[arg(value_name = "FOLDER")]
+        folder: String,
+        /// How the library syncs: read-only, or read-write
+        #[arg(long, value_parser = ["read-only", "read-write"])]
+        mode: String,
+        #[command(flatten)]
+        sign_in: LibrarySignIn,
+    },
+}
+
+/// Who signs in for a library, when it is not an account here.
+#[derive(clap::Args)]
+pub(crate) struct LibrarySignIn {
+    /// Sign in with a Microsoft account that is not here, instead of as an account that is
+    #[arg(long)]
+    pub(crate) another_account: bool,
+    /// Sign in with a Microsoft account that is not here and your own app registration: its
+    /// Application (client) ID in Microsoft Entra
+    #[arg(long, value_name = "ID")]
+    pub(crate) client_id: Option<String>,
+    #[arg(long, value_name = "TENANT", requires = "client_id", help = TENANT_HELP)]
+    pub(crate) tenant: Option<String>,
+    #[arg(long, help = DEVICE_CODE_HELP)]
+    pub(crate) device_code: bool,
+}
+
+impl LibrarySignIn {
+    /// Whether it is someone who has no account here who signs in, whatever accounts there are.
+    pub(crate) fn is_of_another(&self) -> bool {
+        self.another_account || self.client_id.is_some()
+    }
+}
+
+#[derive(Subcommand)]
 pub(crate) enum AccountCmd {
-    /// List every account: id, label, email, sign-in state, mode, and folder with its state
+    /// List every account, a SharePoint library too: id, label, service, email, sign-in state,
+    /// mode, app registration, and folder with its state
     List,
     /// Add an account by signing in to OneDrive or Google Drive; it is named by its email
     ///
@@ -141,9 +209,10 @@ pub(crate) enum AccountCmd {
     },
     /// Show the account's mode, or switch it to read-only or read-write
     ///
-    /// read-write signs in again, in the browser as `login` does or with --device-code on any
-    /// device, asking Microsoft or Google for permission to change the account's files, and waits;
-    /// nothing changes until that permission is granted. read-only needs no sign-in; while
+    /// read-write is switched to at once where Microsoft was given permission to change the
+    /// account's files before. Otherwise, and always for a Google Drive, it signs in again, in the
+    /// browser as `login` does or with --device-code on any device, asking for that permission, and
+    /// waits; nothing changes until it is granted. read-only needs no sign-in; while
     /// changes made here are not sent, the account sends them first and switches by itself,
     /// unless --force. read-write cancels a switch to read-only that waits.
     Mode {
@@ -356,11 +425,10 @@ pub(crate) enum FolderCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Delete in the owner's cloud too what you removed here in a folder shared with you
+    /// Delete for everyone what you removed here in a folder shared with you
     ///
-    /// What you remove in such a folder stays in the owner's cloud until you say so; `sync
-    /// status` names the folders where something waits for your answer. It is deleted for
-    /// everyone the folder is shared with.
+    /// What you remove in such a folder stays in the cloud until you say so; `sync status` names
+    /// the folders where something waits for your answer.
     DeleteRemoved {
         /// The shared folder's path on this computer
         path: String,

@@ -1,5 +1,5 @@
-use crate::cloud_service::ForService;
-use crate::cloud_service::CloudService;
+use crate::cloud_service::ForDrive;
+use crate::cloud_service::DriveKind;
 use super::say_writes_refusal;
 use crate::account::account_trouble::{AccountTrouble, AppRegistrationFailure, GrantFailure, Refused, SignInFailure};
 use crate::account::grant_request::GrantRequest;
@@ -28,6 +28,18 @@ fn each_failure_of_a_sign_in_says_what_happened() {
         (SignInFailure::CodeNotExchanged { detail: detail() }, "Sign-in failed: connection reset"),
         (SignInFailure::NoRefreshToken, "Microsoft did not return a refresh token."),
         (SignInFailure::Unidentified { detail: detail() }, "Could not check which account this is (connection reset); try again."),
+        (SignInFailure::NoOwnDrive, "This Microsoft account has no OneDrive of its own."),
+        (SignInFailure::NoLibraries, "Only a work or school account has SharePoint libraries."),
+        (
+            SignInFailure::LibrariesNotAllowed,
+            "Microsoft did not give K1Drive access to your organization's SharePoint libraries. If it said \"Need admin approval\", \
+             your organization's administrator must approve K1Drive first.",
+        ),
+        (
+            SignInFailure::LibrariesTimedOut,
+            "Timed out waiting for the sign-in. If it said \"Need admin approval\", your organization's administrator must approve \
+             K1Drive first.",
+        ),
         (
             SignInFailure::DeviceCodeNotIssued { detail: "invalid_client: AADSTS70002".into() },
             "Microsoft gave no sign-in code: invalid_client: AADSTS70002",
@@ -36,7 +48,7 @@ fn each_failure_of_a_sign_in_says_what_happened() {
         (SignInFailure::DeviceCodeExpired, "The code expired before the sign-in was finished."),
     ];
     for (failure, sentence) in said {
-        assert_eq!(failure.said(CloudService::OneDrive).to_string(), sentence);
+        assert_eq!(failure.said(DriveKind::OneDrive).to_string(), sentence);
     }
 }
 
@@ -60,7 +72,7 @@ fn each_refusal_of_a_sign_in_says_why() {
         (Refused::NotOnBus { detail: "name taken".into() }, "cannot put the account on the bus: name taken"),
     ];
     for (refused, sentence) in said {
-        assert_eq!(refused.said(CloudService::OneDrive).to_string(), sentence);
+        assert_eq!(refused.said(DriveKind::OneDrive).to_string(), sentence);
     }
 }
 
@@ -82,7 +94,7 @@ fn each_failure_of_a_switch_to_read_write_says_the_account_stays_read_only() {
             "Could not check which account this is (timed out); the account stays read-only.".to_owned(),
         ),
         (GrantFailure::Removed, "This account was removed.".to_owned()),
-        (GrantFailure::DriveNotKnown, format!("{}; the account stays read-only.", crate::account::drive_not_known(CloudService::OneDrive))),
+        (GrantFailure::DriveNotKnown, format!("{}; the account stays read-only.", crate::account::drive_not_known(DriveKind::OneDrive))),
         (
             GrantFailure::OtherAccount { who: "'Work'".into() },
             "This account is 'Work', and the browser signed in as a different Microsoft account; the account stays read-only."
@@ -97,7 +109,7 @@ fn each_failure_of_a_switch_to_read_write_says_the_account_stays_read_only() {
     ];
     for (failure, sentence) in said {
         let trouble = AccountTrouble::Grant { request: GrantRequest::Writes, failure };
-        assert_eq!(trouble.said(CloudService::OneDrive).to_string(), sentence);
+        assert_eq!(trouble.said(DriveKind::OneDrive).to_string(), sentence);
     }
 }
 
@@ -139,7 +151,7 @@ fn each_failure_of_the_consent_to_reach_all_files_says_the_account_syncs_as_befo
     ];
     for (failure, sentence) in said {
         let trouble = AccountTrouble::Grant { request: GrantRequest::AllFiles, failure };
-        assert_eq!(trouble.said(CloudService::OneDrive).to_string(), sentence);
+        assert_eq!(trouble.said(DriveKind::OneDrive).to_string(), sentence);
     }
 }
 
@@ -181,7 +193,7 @@ fn each_failure_of_a_change_of_registration_says_the_registration_was_not_change
         ),
     ];
     for (failure, sentence) in said {
-        assert_eq!(failure.said(CloudService::OneDrive).to_string(), sentence);
+        assert_eq!(failure.said(DriveKind::OneDrive).to_string(), sentence);
     }
 }
 
@@ -193,11 +205,15 @@ fn each_trouble_of_an_account_says_what_went_wrong() {
         (AccountTrouble::Grant { request: GrantRequest::Writes, failure: GrantFailure::Removed }, "This account was removed."),
         (AccountTrouble::ProfileNotRead { detail: "timed out".into() }, "Could not load account info: timed out"),
         (AccountTrouble::AppRegistration(AppRegistrationFailure::Removed), "This account was removed."),
+        (
+            AccountTrouble::NotSignedOut { detail: "secret storage is locked".into() },
+            "This drive is still signed in: its sign-in could not be deleted (secret storage is locked). Sign out again.",
+        ),
         (AccountTrouble::StoredSignInLost, "The stored sign-in was lost. Sign in again."),
         (AccountTrouble::Token { detail: "the session expired".into() }, "the session expired"),
     ];
     for (trouble, sentence) in said {
-        assert_eq!(trouble.said(CloudService::OneDrive).to_string(), sentence);
+        assert_eq!(trouble.said(DriveKind::OneDrive).to_string(), sentence);
     }
 }
 
@@ -233,10 +249,10 @@ fn each_note_of_the_mode_says_why_the_account_runs_read_only_and_why_nothing_is_
         ),
     ];
     for (why, last_error, refusal) in said {
-        assert_eq!(ModeNote::WritesRefused(why.clone()).said(CloudService::OneDrive).to_string(), last_error);
-        assert_eq!(say_writes_refusal(&why, CloudService::OneDrive), refusal);
+        assert_eq!(ModeNote::WritesRefused(why.clone()).said(DriveKind::OneDrive).to_string(), last_error);
+        assert_eq!(say_writes_refusal(&why, DriveKind::OneDrive), refusal);
     }
-    let wider = ModeNote::WiderGrant("Files.ReadWrite".into()).said(CloudService::OneDrive).to_string();
+    let wider = ModeNote::WiderGrant("Files.ReadWrite".into()).said(DriveKind::OneDrive).to_string();
     assert!(wider.starts_with("Microsoft answered a request for read-only access with a token that can also change files (Files.ReadWrite)"), "{wider}");
 }
 
@@ -244,7 +260,7 @@ fn each_note_of_the_mode_says_why_the_account_runs_read_only_and_why_nothing_is_
 /// mends a Google client needs.
 #[test]
 fn a_google_drive_accounts_troubles_name_google() {
-    let google = CloudService::GoogleDrive;
+    let google = DriveKind::GoogleDrive;
     let said = [
         (AccountTrouble::SignIn(Refused::Failed(SignInFailure::ServiceRefused { error: "invalid_client".into(), description: "The OAuth client was not found.".into() })),
          "Google reported an error: invalid_client: The OAuth client was not found."),
@@ -266,4 +282,24 @@ fn a_google_drive_accounts_troubles_name_google() {
     let wider = ModeNote::WiderGrant("https://www.googleapis.com/auth/drive".into()).said(google).to_string();
     assert!(wider.starts_with("Google keeps this account's permission to change files") && wider.ends_with("https://myaccount.google.com/connections"), "{wider}");
     assert_eq!(say_writes_refusal(&WritesRefusal::DriveNotSeen, google), "which Google Drive the account's sign-in reaches has not been seen yet");
+}
+
+/// A library's troubles name SharePoint: not the OneDrive of the person who signed in, but where it
+/// is the person's own OneDrive that is spoken of.
+#[test]
+fn a_librarys_troubles_name_sharepoint() {
+    let library = DriveKind::SharePoint;
+    let said = [
+        (AccountTrouble::SignIn(Refused::AlreadyConnected { id: crate::config::AccountId::new("0123456789ab"), label: "Team".into() }),
+         "This SharePoint library is already connected as 'Team'."),
+        (AccountTrouble::SignIn(Refused::Failed(SignInFailure::NoOwnDrive)), "This Microsoft account has no OneDrive of its own."),
+        (AccountTrouble::Grant { request: GrantRequest::Writes, failure: GrantFailure::NotGranted { granted: "Files.Read.All".into() } },
+         "Microsoft did not allow K1Drive to change files in SharePoint (the sign-in granted \"Files.Read.All\"); the account stays read-only."),
+        (AccountTrouble::AppRegistration(AppRegistrationFailure::OtherCloud { who: "'Ann'".into() }),
+         "The browser signed in as a different Microsoft account than 'Ann', so the app registration was not changed. Sign in as 'Ann', or remove this library and add it again with the other account."),
+    ];
+    for (trouble, sentence) in said {
+        assert_eq!(trouble.said(library).to_string(), sentence);
+    }
+    assert_eq!(say_writes_refusal(&WritesRefusal::DriveNotSeen, library), "which SharePoint library the account's sign-in reaches has not been seen yet");
 }

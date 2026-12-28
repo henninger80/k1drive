@@ -49,9 +49,9 @@
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use k1drive_cloud::{CloudCapabilities, CloudDrive, CloudError, CloudItemId, ContentHasher, ContentNotRead, UploadContent, UploadPart, UploadPartAnswer, UploadTarget, WritePrecondition};
+use k1drive_cloud::{CloudCapabilities, CloudDrive, CloudError, CloudItemId, ContentHasher, ContentNotRead, StoredContent, UploadContent, UploadPart, UploadPartAnswer, UploadTarget, WritePrecondition};
 use k1drive_tree::{
-    CloudItemReference, ConfirmedItem, ContentHash, ContentVersion, ItemMemory, ItemPlace, ItemVersions, MismatchedItem, MismatchedItemStanding, OwnUploadContent, RecordedRequest, RequestRecord, UploadSessionAddress,
+    CloudItemReference, ConfirmedItem, ContentHash, ContentVersion, ItemMemory, ItemPlace, ItemVersions, LocalItemId, MismatchedItem, MismatchedItemStanding, OwnUploadContent, RecordedRequest, RequestRecord, UploadSessionAddress,
     UploadSessionRecord, UploadSessionStanding,
 };
 use tokio_util::sync::CancellationToken;
@@ -131,11 +131,11 @@ pub(crate) fn decide_upload_start(memory: &ItemMemory, size: u64) -> UploadStart
 /// Whether an upload stops before its next part, and as what. Pure. While content is
 /// held (`SendingHolds::is_held(StepClass::Content, now)`: a pause, a stop, the sign-out,
 /// writes that are not allowed, a throttle, no answer from Microsoft): `StepOutcome::NotRun(StepObstacle::SendingStopped)`. For a
-/// full cloud (`CloudSpace::is_full`), when nothing holds:
+/// full drive (the account's own: `CloudSpace::is_full`), when nothing holds:
 /// `StepOutcome::Refused(StepRefusal::NoSpace { free_space: None })`, which the settlement
 /// writes nothing for. Either way the session is kept.
-pub(crate) fn decide_stop_between_parts(is_content_held: bool, is_cloud_full: bool) -> Option<StepOutcome> {
-    match (is_content_held, is_cloud_full) {
+pub(crate) fn decide_stop_between_parts(is_content_held: bool, is_drive_full: bool) -> Option<StepOutcome> {
+    match (is_content_held, is_drive_full) {
         (true, _) => Some(StepOutcome::NotRun(StepObstacle::SendingStopped)),
         (false, true) => Some(StepOutcome::Refused(StepRefusal::NoSpace { free_space: None })),
         (false, false) => None,
@@ -224,7 +224,19 @@ pub(super) async fn hash_content(file: &Arc<LocalContentFile>, hasher: Box<dyn C
 
 /// The session the cloud is asked about, of the session the step memory keeps.
 fn to_cloud_session(session: &UploadSessionRecord) -> k1drive_cloud::UploadSession {
-    k1drive_cloud::UploadSession { address: session.address.as_str().to_owned(), expires_at: session.expires_at, size: session.content.size() }
+    k1drive_cloud::UploadSession { address: session.address.as_str().to_owned(), expires_at: session.expires_at, size: session.content.size(), mtime: session.content.mtime().0 }
+}
+
+/// The content the cloud answered is not the one sent: it made it of that one
+/// (`StoredContent::MayBeRewritten`), and the step's commit takes it as a newer version of the
+/// cloud's. Never sent again: it would be changed again. An answer that carries no hash is taken
+/// as sent.
+fn note_rewritten_content(item: LocalItemId, sent: &mut SentContent) {
+    let Some(ContentVersion::Hashed { hash: Some(answered), .. }) = &sent.item.content else { return };
+    if *answered != sent.sent_hash {
+        tracing::debug!("the cloud changed the content sent for item {item}: the folder takes the cloud's");
+        sent.item.rewritten_from = Some(sent.sent_hash.clone());
+    }
 }
 
 /// The place of a new file, when `target` is one.
@@ -252,9 +264,11 @@ impl ContentTransfer {
         Self { cloud, sending_holds, cloud_space, running_steps, limits }
     }
 
-    /// Whether the upload stops now ([`decide_stop_between_parts`]).
-    fn find_stop(&self) -> Option<StepOutcome> {
-        decide_stop_between_parts(self.sending_holds.is_held(StepClass::Content, (self.cloud.clock)()), self.cloud_space.is_full())
+    /// Whether the upload of `item` into `target` stops now ([`decide_stop_between_parts`]): the
+    /// full cloud is the account's own drive, and stops nothing that goes into another.
+    fn find_stop(&self, item: &ItemVersions, target: &ContentTarget) -> Option<StepOutcome> {
+        let is_drive_full = self.cloud_space.is_full() && *self.find_target_drive(item, target) == self.cloud.drive_id;
+        decide_stop_between_parts(self.sending_holds.is_held(StepClass::Content, (self.cloud.clock)()), is_drive_full)
     }
 
     /// The session of `item` is given up before it ended.
@@ -336,15 +350,17 @@ impl ContentTransfer {
     /// transfer as its case of [`TransferEnd`].
     ///
     /// Before it answers, the hash of the answer is asked
-    /// ([`check_sent_content`](Self::check_sent_content)).
+    /// ([`check_sent_content`](Self::check_sent_content)) — but for a drive that may change what it
+    /// is sent, whose content is taken as a newer version of the cloud's
+    /// ([`note_rewritten_content`]).
     pub(super) async fn send(&self, item: &ItemVersions, target: &ContentTarget, file: &Arc<LocalContentFile>) -> Result<SentContent, TransferEnd> {
         let (id, size) = (item.local_item_id, file.size());
-        if let Some(outcome) = self.find_stop() {
+        if let Some(outcome) = self.find_stop(item, target) {
             return Err(outcome.into());
         }
         let memory = self.cloud.store.read_items(move |items| items.find_item_memory(id)).await.map_err(fail_store)?;
         self.running_steps.tell_progress(id, 0, size);
-        let sent = match decide_upload_start(&memory, size) {
+        let mut sent = match decide_upload_start(&memory, size) {
             UploadStart::Empty => return self.send_empty_content(item, target, file).await,
             UploadStart::Resume(session) => match self.find_session_target(target, &session).await? {
                 Some(session_target) => self.go_on_with_session(item, &session_target, file, session).await?,
@@ -355,7 +371,10 @@ impl ContentTransfer {
             },
             UploadStart::Open => self.open_session(item, target, file).await?,
         };
-        self.check_sent_content(item, target, &sent).await?;
+        match self.drive_of_target(item, target).capabilities().stored_content {
+            StoredContent::AsSent => self.check_sent_content(item, target, &sent).await?,
+            StoredContent::MayBeRewritten => note_rewritten_content(id, &mut sent),
+        }
         Ok(sent)
     }
 
@@ -566,7 +585,7 @@ impl ContentTransfer {
         let (mut hasher, mut hashed, mut next) = (drive.content_hasher(), 0u64, session.next_offset);
         loop {
             self.running_steps.tell_progress(id, next, size);
-            if let Some(outcome) = self.find_stop() {
+            if let Some(outcome) = self.find_stop(item, target) {
                 tracing::debug!("the upload of item {id} stops at {next} of {size} bytes; its session is kept");
                 return Err(outcome.into());
             }

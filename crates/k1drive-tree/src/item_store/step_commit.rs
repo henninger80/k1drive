@@ -27,7 +27,9 @@
 //! same, in the part that was confirmed — the cloud version as the cloud answered it, the place
 //! that was sent as the place agreed on, the content that was sent as the content agreed on — and
 //! as the local content only when that is still the one that was sent. What the program did since
-//! then differs from what was agreed on, and the next plan sends it. The removal of an item asks
+//! then differs from what was agreed on, and the next plan sends it. A content the cloud made
+//! anew of the one sent is written also where a listing brought it before the commit
+//! (`is_rewritten_content_listed`). The removal of an item asks
 //! all of them: the folder does not show what was removed.
 //!
 //! **Which row is written.** What the cloud confirmed of an item it had is written to the
@@ -87,7 +89,7 @@ use crate::step_memory::{
 };
 use super::{check_can_hold, check_directory, check_empty, find_item_at, refuse, ItemStore};
 use crate::model::{ContentPresence, ContentVersion, Item, ItemKind, ItemPlace, ItemVersion, LocalItemId, CloudItemReference, PlaceByOwnName};
-use crate::sync_plan::{compare_local_content, decide_directory_removal, leave_out_inside_of_files, BelowRemovedDirectoryFacts, ContentChange, DirectoryRemovalOutcome, ItemBelowRemovedDirectory, ItemVersions};
+use crate::sync_plan::{compare_cloud_content, compare_local_content, decide_directory_removal, leave_out_inside_of_files, BelowRemovedDirectoryFacts, ContentChange, DirectoryRemovalOutcome, ItemBelowRemovedDirectory, ItemVersions};
 use crate::{ConfirmedCloudVersion, FoldedName, TreeError};
 
 /// What became of a step's commit.
@@ -114,6 +116,9 @@ pub struct ConfirmedItem {
     /// A file's content, told as the cloud tells one ([`ContentVersion::Hashed`]); `None` for
     /// a directory.
     pub content: Option<ContentVersion>,
+    /// The hash of the content sent, where the cloud keeps another, which it made of it
+    /// (`StoredContent::MayBeRewritten`): `content` is then a newer version of the cloud's.
+    pub rewritten_from: Option<ContentHash>,
     pub item_tag: ItemTag,
 }
 
@@ -146,9 +151,11 @@ impl ItemStore<'_> {
     /// The commit of [`CloudStep::SendContent`](crate::CloudStep::SendContent):
     /// the cloud has the content that was sent, and answered the item as `sent`. The cloud's
     /// version is what was answered, its content is the content agreed on, and the local
-    /// content too when that is still the one that was sent. `ended_session` is the upload
-    /// session that ended with the upload, when one sent it: it is forgotten, and not
-    /// cancelled.
+    /// content too when that is still the one that was sent — but for a content the cloud made
+    /// of the one sent ([`ConfirmedItem::rewritten_from`]), which the file takes next. Where a
+    /// listing brought that content first, the cloud's version stays what the listing said.
+    /// `ended_session` is the upload session that ended with the upload, when one sent it: it
+    /// is forgotten, and not cancelled.
     pub fn commit_send_content(&mut self, item: &ItemVersions, sent: &ConfirmedItem, ended_session: Option<&UploadSessionAddress>) -> Result<StepCommitOutcome, TreeError> {
         self.write(|tx| commit_send_content(tx, item, sent, ended_session))
     }
@@ -486,7 +493,24 @@ fn confirm_item(tx: &Transaction<'_>, item: LocalItemId, confirmed: &ConfirmedIt
 /// too when that is still `sent`, the one the step was planned from. Where a program
 /// opened the file for writing since, `sent` is the content kept from before its first
 /// writer, and what was confirmed is kept there instead: closed unchanged, the file agrees.
-fn agree_on_confirmed_content(row: &mut Item, sent: Option<&ContentVersion>, confirmed: Option<&ContentVersion>) {
+///
+/// A content the cloud made of the one sent (`rewritten_from`) is newer than what is here: the
+/// one agreed on is then the one sent, and the plan has the file take the cloud's. Where the
+/// file was changed here since, or is open for writing, the cloud's is agreed on as any other:
+/// it was made of the content that change began with, and no change of somebody else's.
+fn agree_on_confirmed_content(row: &mut Item, sent: Option<&ContentVersion>, confirmed: &ConfirmedItem) {
+    if let Some(hash) = &confirmed.rewritten_from {
+        let local = row.local.as_mut().filter(|local| row.content_before_write.is_none() && local.content.as_ref() == sent);
+        if let (Some(local), Some(sent)) = (local, sent) {
+            let own = with_hash(sent, hash);
+            local.content = Some(own.clone());
+            row.synced_content = Some(own);
+        } else {
+            row.synced_content = confirmed.content.clone();
+        }
+        return;
+    }
+    let confirmed = confirmed.content.as_ref();
     row.synced_content = confirmed.cloned();
     if row.content_before_write.is_some() && row.content_before_write.as_ref() == sent {
         row.content_before_write = confirmed.cloned();
@@ -494,6 +518,12 @@ fn agree_on_confirmed_content(row: &mut Item, sent: Option<&ContentVersion>, con
     if let Some(local) = row.local.as_mut().filter(|local| local.content.as_ref() == sent) {
         local.content = confirmed.cloned();
     }
+}
+
+/// `content`, of this folder's own, told by `hash` from now on.
+fn with_hash(content: &ContentVersion, hash: &ContentHash) -> ContentVersion {
+    let (mtime, mtime_nsec) = content.mtime();
+    ContentVersion::Hashed { size: content.size(), mtime, mtime_nsec, hash: Some(hash.clone()), content_tag: None }
 }
 
 /// [`ItemStore::commit_make_directory`] and [`ItemStore::commit_send_new_file`], inside the
@@ -540,7 +570,7 @@ pub(crate) fn commit_new_item(
         forget_temporary_name_unless_at(tx, id, place)?;
     }
     row.synced_place = Some(ItemPlace { parent_local_item_id: sent_directory, name: name.to_owned() });
-    agree_on_confirmed_content(&mut row, sent, made.content.as_ref());
+    agree_on_confirmed_content(&mut row, sent, made);
     write_item(tx, &row)?;
     Ok(StepCommitOutcome::Written)
 }
@@ -557,16 +587,34 @@ fn find_planned_item_of_cloud(conn: &Connection, planned: &ItemVersions, confirm
     Ok(find_bound_item(conn, &confirmed.item)?.filter(|row| planned.are_cloud_and_synced_those_of(row)))
 }
 
+/// Whether a listing wrote to `row`, since the step of `planned` began, the content the cloud
+/// made of the one sent and answered as `sent`, and nothing else of the row changed. What it
+/// said beside the content may be older than the answer (a library is told the time after the
+/// content came) or newer (a rename since): the rows cannot tell. An older one is followed by
+/// a listing of what came after it, a newer one is said once, so the listing's is the version
+/// to keep. With another content the cloud's was changed again since.
+fn is_rewritten_content_listed(planned: &ItemVersions, row: &Item, sent: &ConfirmedItem) -> bool {
+    let listed = row.cloud.as_ref().and_then(|cloud| cloud.content.as_ref());
+    sent.rewritten_from.is_some()
+        && listed.is_some()
+        && compare_cloud_content(listed, sent.content.as_ref()) == ContentChange::Same
+        && (&planned.synced_place, &planned.synced_content) == (&row.synced_place, &row.synced_content)
+}
+
 /// [`ItemStore::commit_send_content`], inside the caller's transaction, which is dropped on
 /// any error.
 pub(crate) fn commit_send_content(tx: &Transaction<'_>, item: &ItemVersions, sent: &ConfirmedItem, ended_session: Option<&UploadSessionAddress>) -> Result<StepCommitOutcome, TreeError> {
-    let Some(id) = find_planned_item_of_cloud(tx, item, sent)?.map(|row| row.local_item_id) else { return Ok(StepCommitOutcome::RowsChanged) };
-    if !confirm_item(tx, id, sent)? {
-        return Ok(StepCommitOutcome::RowsChanged);
-    }
+    let id = match find_planned_item_of_cloud(tx, item, sent)? {
+        Some(row) if confirm_item(tx, row.local_item_id, sent)? => row.local_item_id,
+        Some(_) => return Ok(StepCommitOutcome::RowsChanged),
+        None => match find_bound_item(tx, &sent.item)?.filter(|row| is_rewritten_content_listed(item, row, sent)) {
+            Some(row) => row.local_item_id,
+            None => return Ok(StepCommitOutcome::RowsChanged),
+        },
+    };
     let mut row = read_row(tx, id)?;
     let sent_content = item.local.as_ref().and_then(|local| local.content.as_ref());
-    agree_on_confirmed_content(&mut row, sent_content, sent.content.as_ref());
+    agree_on_confirmed_content(&mut row, sent_content, sent);
     write_item(tx, &row)?;
     forget_confirmed_request(tx, id, ConfirmedRequest::Upload { ended_session })?;
     Ok(StepCommitOutcome::Written)
@@ -860,8 +908,7 @@ pub(crate) fn commit_hash_local_content(tx: &Transaction<'_>, item: &ItemVersion
     let Some((local, content)) = row.local.as_mut().and_then(|local| local.content.clone().map(|content| (local, content))) else {
         return Err(refuse_step(item.local_item_id, "the folder shows no content of it"));
     };
-    let (mtime, mtime_nsec) = content.mtime();
-    let hashed = ContentVersion::Hashed { size: content.size(), mtime, mtime_nsec, hash: Some(hash.clone()), content_tag: None };
+    let hashed = with_hash(&content, hash);
     local.content = Some(hashed.clone());
     write_item(tx, &row)?;
     carry_content(tx, item.local_item_id, &content, &hashed)?;

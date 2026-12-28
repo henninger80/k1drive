@@ -155,7 +155,7 @@ journalctl --user -u k1drive-move-from-konedrive -p err
 
 ## Remove
 
-1. On **Account Settings**, choose **Disconnect This Account…**, for every account.
+1. On **Drive Settings**, choose **Disconnect This Drive…**, for every drive.
 2. Remove the packages: `sudo apt purge k1drived`, `sudo dnf remove k1drived` or
    `sudo zypper remove k1drived`. It takes `k1drive` and `k1drive-kde` with it, and the
    repository too. `apt remove` keeps the repository, and a repository file you changed stays as
@@ -243,20 +243,22 @@ space. Closing the window does not stop syncing: the service syncs without it.
 
 ![The Status page](screenshots/status.png)
 
-The sidebar lists your accounts, each with the icon of its service, OneDrive or Google Drive, and
-its name, such as "Personal". Each shows its state, the number of issues, and how full its drive is: the bar turns
-amber at 90% and red when it is full. Click an account to show it. **Add Account** under the list
-adds one more: **Add OneDrive…**, **Add OneDrive with Own Application…**, or **Add Google
-Drive…**.
-Each account needs its own empty folder, and one folder cannot be inside another.
+The sidebar lists your drives, each with the icon of its service, OneDrive, SharePoint or Google Drive, and
+its name, such as "Personal" or "Marketing - Documents". Each is an account of its own here, and shows its state, the number of issues, and how full its drive is: the bar turns
+amber at 90% and red when it is full. Click one to show it. **Add Drive** under the list
+adds one more: **OneDrive…**, **OneDrive with Own Application…**, **SharePoint
+Library…**, or **Google Drive…**. With libraries of yours here and not your OneDrive, **OneDrive…**
+offers the account you are signed in with first.
+Each drive needs its own empty folder, and one folder cannot be inside another.
 
 Above the page are the account's **Sync Now**, **Pause** and **Open Folder**, and its tabs:
 
 - **Status**: what the account does now: the space used, the transfers and the history.
 - **Issues**: what needs you, such as changes that **Can't Upload**, with what to do.
 - **Space**: what takes the space of your drive, in the cloud and on this computer.
-- **Account Settings**: the account's name, **Two-way sync**, its folder, previews, and the free
-  space to keep.
+- **Drive Settings**: the drive's name, **Two-way sync**, its folder, previews, the free
+  space to keep, and the sign-in: whose it is, which other drives use it, and **Sign Out**. The drives
+  of one sign-in sign out together: **Sign Out…** lists them first.
 
 **Settings**, at the foot of the sidebar, is for the whole app: start at login, the tray, the
 folder in the file manager's places, pausing on a metered connection or on battery, and the proxy.
@@ -283,7 +285,7 @@ login, or K1Drive's next upgrade.
 
 The tray icon shows the account's state: synced, syncing, paused, signed out, or needing you.
 Click it to show or hide the window. Its menu opens the folder, syncs now, pauses and quits. Each
-account has its own icon, unless you turn off **Show a tray icon for each account**.
+drive has its own icon, unless you turn off **Show a tray icon for each drive**.
 
 ### Free up space
 
@@ -320,32 +322,40 @@ mode. **Sync Anyway** syncs until the connection or the power changes.
 ### Folders shared with you
 
 A folder someone shared with you shows in the folder once you add it to your files: on OneDrive on
-the web, open **Shared**, then the folder's **Add shortcut to My files** (**Add to My files** with
-a personal account). It appears where you put its shortcut, and syncs as your own files do: what
-you open downloads, and what you change goes to the owner's OneDrive, for everyone it is shared
-with. A work or school account needs **Allow Access…** first (see
-[Uploading and deleting](#uploading-and-deleting)).
+the web, open **Shared**, then the folder's **Add shortcut to My files** (**Add to My files** with a
+personal account). It appears where you put its shortcut, and syncs as your own files do: what you
+open downloads, and what you change goes to the owner's OneDrive, for everyone it is shared with. A
+SharePoint library, or a folder in one, comes the same way: open it on the site and choose **Add
+shortcut to OneDrive**. What you change then goes to the site. A work or school account needs
+**Allow Access…** first (see [Uploading and deleting](#uploading-and-deleting)).
 
 - **Status** lists them under **Shared With You**: whose each is, and whether you can edit or only
   view it. Dolphin shows them with the shared emblem, and the read-only one beside it when you can
   only view.
 - **A folder you can only view** takes no change: the files say "Read-only file system". Ask the
   owner for Edit; what you could not save comes as it is once they give it.
+- **A library K1Drive may not change yet** is read-only here too: Status asks for **Allow Access…**
+  on Drive Settings, and two-way sync goes on by itself after it.
+- **A library whose owner requires check-out or approval**, or hides drafts from readers, is
+  read-only here, that folder alone, and Status says why. Two-way sync goes on by itself once that
+  ends.
+- **A library can be here twice**: as a shortcut in your files, and as a drive of its own (**Open a
+  SharePoint library?** in [How do I…](#how-do-i)). Each has its own downloads.
 - **Rename it, or move it** within your files: only your shortcut changes. **Delete it** to take it
-  out of your files: only the shortcut goes, and the owner and the others keep everything. A
-  folder you can only view is taken out on the web, with **Remove shortcut**, since its files
-  cannot be deleted. Moving it out of the K1Drive folder copies it, and does the same.
+  out of your files: only the shortcut goes, and everybody else keeps everything. A folder you can
+  only view is taken out on the web, with **Remove shortcut**, since its files cannot be deleted.
+  Moving it out of the K1Drive folder copies it, and does the same.
 - **A folder of yours with the same name**, made here and not uploaded yet when the shared one
   comes, stays yours: it is renamed, with this computer's name added, and uploads to your OneDrive.
-- **What you delete inside it** is the owner's, so K1Drive asks first. A notification and Issues,
-  under **Removed From Shared Folders**, say what is gone here and still in the owner's OneDrive.
-  **Delete for Everyone** deletes it there too, into the owner's recycle bin. **Restore** brings it
-  back here. It waits for as long as you like. [F315](limitations/F315.md)
+- **What you delete inside it** is not yours alone, so K1Drive asks first. A notification and
+  Issues, under **Removed From Shared Folders**, say what is gone here and still in the cloud.
+  **Delete for Everyone** deletes it there too, into the recycle bin of the owner or of the site.
+  **Restore** brings it back here. It waits for as long as you like. [F315](limitations/F315.md)
 - **Changes made by others** come within five minutes. **Sync Now** on Status brings them at once.
   [F313](limitations/F313.md)
 - **Moving a file into or out of a shared folder** copies it to the other OneDrive and deletes the
-  original, as between two accounts. A file moved out stays with the owner until you answer, as one
-  you delete. [F312](limitations/F312.md)
+  original, as between two accounts. A file moved out stays there until you answer, as one you
+  delete. [F312](limitations/F312.md)
 - **A folder that cannot sync** is listed on Issues under **Shared Folders That Can't Sync**, with
   what to do: the owner stopped sharing it or deleted it, or your organization has not allowed
   K1Drive to reach it. `k1drivectl sync state <path>` says it of any file in it.
@@ -382,10 +392,11 @@ Kerberos are not supported.
 
 ### Use another folder, or disconnect
 
-![The Account Settings page](screenshots/account-settings.png)
+![The Drive Settings page](screenshots/account-settings.png)
 
-On Account Settings, **Use Another Folder…** moves the account to a new empty folder.
-**Disconnect This Account…** also signs the account out and forgets it here. Either way, the old
+On Drive Settings, **Use Another Folder…** moves the account to a new empty folder.
+**Disconnect This Drive…** forgets the drive here; your other drives with the same sign-in stay
+connected. Either way, the old
 folder keeps the downloaded files and your own, as local files. Nothing in the cloud is deleted.
 The window asks first, and says how many items are still waiting to be sent to the cloud: new or
 changed files and folders, renames, deletions. Those are not sent. The old folder can be chosen
@@ -419,7 +430,7 @@ A folder shared with you also carries the shared emblem, and the read-only one b
 can only view it ([Folders shared with you](#folders-shared-with-you)).
 
 Previews of images, videos, PDFs, office documents and EPUB books come from the cloud, and download
-nothing. This needs **Previews without downloading** on Account Settings, which is on at first.
+nothing. This needs **Previews without downloading** on Drive Settings, which is on at first.
 Other previews, and any at the largest zoom, download the file. To avoid that, turn previews off
 in the folder: **View → Show Previews**.
 
@@ -435,8 +446,9 @@ in the folder: **View → Show Previews**.
 
 ## Uploading and deleting
 
-A read-only account refuses changes. To upload them, turn on **Two-way sync** on Account
-Settings, and allow it in your browser. If your organization does not allow it, the account stays
+A read-only account refuses changes. To upload them, turn on **Two-way sync** on Drive
+Settings. If you have not allowed K1Drive to change your files before, your browser asks you to.
+A Google Drive always asks. If your organization does not allow it, the account stays
 read-only, and Status says why. With two-way sync, what you add, change, rename, move or delete in
 the folder happens in OneDrive too.
 
@@ -445,7 +457,7 @@ the folder happens in OneDrive too.
 - **A file changed on both sides** is kept twice. If `Report.docx` changed on both sides, yours
   goes up beside it as `Report-<computer name>.docx`. Issues lists it under **Kept Both Versions**.
 - **Some changes stay here**: a name OneDrive refuses, a file too large for OneDrive, anything new
-  while OneDrive is full, and files whose names match **Never uploaded** on Account Settings.
+  while OneDrive is full, and files whose names match **Never uploaded** on Drive Settings.
   Issues lists them under **Can't Upload**.
 - **Moving a file out of the folder** deletes it in OneDrive. A file not downloaded yet downloads
   on the way.
@@ -458,20 +470,20 @@ Trash** in Dolphin asks whether to delete instead. For older KDE versions, see
 [Known problems](#known-problems). [F302](limitations/F302.md) In a folder shared with you, K1Drive
 asks first ([Folders shared with you](#folders-shared-with-you)).
 
-**Turning two-way sync off.** Turn off **Two-way sync** on Account Settings. Changes still
+**Turning two-way sync off.** Turn off **Two-way sync** on Drive Settings. Changes still
 waiting go up first, then the account switches by itself. **Switch Now** there switches at once.
 The waiting changes then stay here, and go up when you turn two-way sync on again.
 
 **Files shared with you.** A work or school account reaches only its own OneDrive until Microsoft
-allows K1Drive more. **Files shared with you** on Account Settings says which it is, and **Allow
-Access…** asks, in your browser, for every file you can open: folders shared with you and your
-organization's libraries. Many organizations let only their administrator allow it: Microsoft then
-says "Need admin approval", and nothing changes until the administrator approves K1Drive. Your
+allows K1Drive more. **Files shared with you** on Drive Settings says which it is, and **Allow
+Access…** asks, in your browser, for every file you can open, such as folders shared with you. Many
+organizations let only their administrator allow it: Microsoft then says "Need admin approval", and nothing changes until the administrator approves K1Drive. Your
 account syncs as before meanwhile. Turning two-way sync on or off may ask you to allow it again.
 A personal account and a Google Drive need none of it. From a
 terminal: `k1drivectl account consent`. Once it is allowed, the folders shared with you that you
-added to your files sync ([Folders shared with you](#folders-shared-with-you)); your
-organization's libraries are not synced yet.
+added to your files sync ([Folders shared with you](#folders-shared-with-you)). Adding a SharePoint
+library asks for a permission of its own, to find your organization's sites, and only then
+([How do I…](#how-do-i), **Open a SharePoint library?**).
 
 ## How do I…
 
@@ -490,7 +502,21 @@ fails. Google keeps a version for 30 days, or fewer where a file has 100.
 
 **Keep a folder on this computer?** In Dolphin, choose **Always Keep on This Device**, or run
 `k1drivectl sync pin <folder>`. Status shows how much is left to download. Kept files are not
-downloaded past the free space to keep, set on Account Settings: 10 GiB at first.
+downloaded past the free space to keep, set on Drive Settings: 10 GiB at first.
+
+**Open a SharePoint library?** Press **Add Drive** in the sidebar and choose **SharePoint
+Library…**. Choose the work or school account to use, one that is signed in already or another, and
+whether the library is read-only or synced both ways. The first time K1Drive asks, in your browser,
+for permission to see your organization's sites and the files shared with you; then it lists the
+sites you follow; search for another site, or paste the library's address from your browser, and
+choose an empty folder. The library shows in the sidebar as an account of its own, with its own
+Status, Issues and **Drive Settings**; messages about it say SharePoint. You need no OneDrive in
+K1Drive for it. Your OneDrive and your libraries sign in and out together; removing a library leaves
+the others signed in, and its files as local files. A library synced both ways is read-only while
+you can only view it, or its owner requires check-out or approval of changes, or hides drafts from
+readers: Status says so, the switch on Drive Settings is off until that ends, and two-way sync goes
+on by itself once that ends. From a terminal: `k1drivectl library find` and `k1drivectl library add
+'<address>' <empty folder> --mode read-only`; more in [command-line.md](command-line.md#accounts).
 
 **See why something is downloading?** Run `k1drivectl sync transfers` to see the files; with
 several accounts, `k1drivectl --account <email> sync transfers`. In Plasma, the long ones also
@@ -520,9 +546,8 @@ open for writing goes up once the program closes it.
   folder. Run backups as yourself. [F301](limitations/F301.md)
 - **Moving a file to another account's folder is slow.** It downloads, goes to the first
   account's recycle bin, and uploads to the other as a new file. [F124](limitations/F124.md)
-- **Something in OneDrive is not in the folder**: the Personal Vault, shortcuts to a shared file or
-  to a SharePoint library, a file OneDrive gives no valid size for. Issues lists them. Use OneDrive
-  on the web.
+- **Something in OneDrive is not in the folder**: the Personal Vault, shortcuts to a shared file, a
+  file OneDrive gives no valid size for. Issues lists them. Use OneDrive on the web.
   [P7](limitations/P7.md)
 - **A file with a very long name shows as `Its beginning…its end.pdf`.** Linux takes names of up to
   255 bytes; OneDrive and Google Drive keep the whole name, also when you move the file. A copy
@@ -533,12 +558,15 @@ open for writing goes up once the program closes it.
   changes.** It is a link to the notebook in OneNote for the web: its sections stay in OneDrive.
   Edit it there; rename, move or delete it here as any file, and the notebook follows.
   [P7](limitations/P7.md)
+- **"This library cannot be read".** Your access to the SharePoint library may have been taken away,
+  or the library deleted: ask the owner of its site. What is not uploaded stays here, and goes by
+  itself once you have access again. Your downloaded files stay as they are.
 - **A change made in a folder shared with you takes up to five minutes to come here.** **Sync Now**
   on Status brings it at once. [F313](limitations/F313.md)
 - **Moving a file into or out of a folder shared with you is slow.** It is copied to the other
   OneDrive and deleted from the first. [F312](limitations/F312.md)
-- **A file you deleted in a folder shared with you is still in the owner's OneDrive.** It waits for
-  your answer on Issues: **Delete for Everyone** or **Restore**. [F315](limitations/F315.md)
+- **A file you deleted in a folder shared with you is still in the cloud.** It waits for your answer
+  on Issues: **Delete for Everyone** or **Restore**. [F315](limitations/F315.md)
 - **`rm -r` of a folder shared with you to view only fails with "Read-only file system".** Take it
   out of your files on the web, with **Remove shortcut**. [F315](limitations/F315.md)
 - **A folder shared with you stays empty, and Issues says its changes are not listed.** Its
@@ -633,7 +661,7 @@ problem privately, as [SECURITY.md](../SECURITY.md) says.
 
 K1Drive signs in to Google Drive only with an app registration you make yourself, once, in
 Google Cloud: [google-app-registration.md](google-app-registration.md) says how, in four steps.
-Then choose **Add Google Drive…** under **Add Account**, or on the first page, and fill in its
+Then choose **Google Drive…** under **Add Drive**, or **Add Google Drive…** on the first page, and fill in its
 **Client ID** and **Client secret**. From a terminal:
 `k1drivectl account add --service google-drive --client-id <id> --mode <mode>`.
 
@@ -649,7 +677,7 @@ The folder is your **My Drive**. Everything this guide says of OneDrive holds fo
 If Google shows an error instead of its sign-in, or Status says the Google Drive API is not
 enabled, see [If the sign-in fails](google-app-registration.md#if-the-sign-in-fails). After a
 change of the secret store, a Google Drive account asks for its client secret again: choose
-**Change…** beside **App registration** on Account Settings, and give the same client ID and
+**Change…** beside **App registration** on Drive Settings, and give the same client ID and
 secret.
 
 ## Your own app registration

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use crate::account::account_trouble::SignInFailure;
-use crate::cloud_service::ForService;
+use crate::cloud_service::ForDrive;
 use crate::cloud_service::{connect, oauth_endpoints, redirect_host, CloudService, ServiceEndpoints};
 use crate::config::{AppRegistration, DriveId};
 
@@ -37,6 +37,9 @@ pub fn oauth_client(http: HttpClient, service: CloudService, endpoints: &Service
 pub(crate) enum Attempt {
     Browser(BrowserAttempt),
     DeviceCode(DeviceCodeAttempt),
+    /// The tokens are here, with no page to open: the sign-in of the same person gave them, which
+    /// is another account's, or the account's own.
+    Given { oauth: OAuthClient, tokens: TokenResponse },
 }
 
 impl From<BrowserAttempt> for Attempt {
@@ -57,6 +60,7 @@ impl Attempt {
         match self {
             Attempt::Browser(attempt) => &attempt.oauth,
             Attempt::DeviceCode(attempt) => &attempt.oauth,
+            Attempt::Given { oauth, .. } => oauth,
         }
     }
 
@@ -72,6 +76,7 @@ impl Attempt {
         match self {
             Attempt::Browser(attempt) => attempt.tokens(timeout, cancel).await.map(|(tokens, browser)| (tokens, Some(browser))),
             Attempt::DeviceCode(attempt) => attempt.tokens(cancel).await.map(|tokens| (tokens, None)),
+            Attempt::Given { tokens, .. } => Ok((tokens, None)),
         }
     }
 }
@@ -89,7 +94,10 @@ pub struct UserCode {
 /// waits for the method that asked ([`ANSWER_LIMIT`]), so that no code comes once nobody is
 /// told it any more, and no sign-in waits for it.
 const CODE_REQUEST_LIMIT: Duration = Duration::from_secs(10);
-const _: () = assert!(CODE_REQUEST_LIMIT.as_secs() + 10 <= ANSWER_LIMIT.as_secs());
+/// How long Microsoft is given to say whether a sign-in needs a page at all: a device code may
+/// still have to be asked for after it, within the same [`ANSWER_LIMIT`].
+pub(super) const ALLOWED_REQUEST_LIMIT: Duration = Duration::from_secs(10);
+const _: () = assert!(ALLOWED_REQUEST_LIMIT.as_secs() + CODE_REQUEST_LIMIT.as_secs() < ANSWER_LIMIT.as_secs());
 
 /// An attempt with a device code: Microsoft gave the code, and is polled until the person has
 /// signed in with it.
@@ -166,6 +174,11 @@ impl BrowserAttempt {
         self.oauth.picker_authorize_url(&self.redirect_uri, &self.pkce, &self.csrf).to_string()
     }
 
+    /// The authorization URL for the person with this email, their name filled in.
+    pub(crate) fn pinned_url(&self, email: &str) -> String {
+        self.oauth.pinned_authorize_url(&self.redirect_uri, &self.pkce, &self.csrf, Some(email)).to_string()
+    }
+
     /// Waits for the browser, for at most `timeout`, and exchanges the code. The tokens
     /// come with the browser's request, still unanswered: whoever decides what the tokens
     /// lead to says it there. `Err` says why there are no tokens, and a browser that
@@ -192,20 +205,24 @@ impl BrowserAttempt {
         match tokens {
             Ok(tokens) => Ok((tokens, browser)),
             Err(why) => {
-                browser.say(&why.said(service).to_string());
+                browser.say(&why.said(service.into()).to_string());
                 Err(why)
             }
         }
     }
 }
 
-/// Who a sign-in turned out to be: the drive, and the email when `/me` answered.
+/// Who a sign-in turned out to be: the person's own drive, and the person's id and email when
+/// `/me` answered. A library's sign-in has no drive, which it does not ask for, and always a person.
+#[derive(Clone)]
 pub(crate) struct Identity {
-    pub(crate) drive: DriveId,
+    pub(crate) drive: Option<DriveId>,
+    pub(crate) person: Option<String>,
     pub(crate) email: Option<String>,
 }
 
 /// What an attempt that succeeded has: these tokens, this drive, this email.
+#[derive(Clone)]
 pub(crate) struct SignedIn {
     pub(crate) tokens: TokenResponse,
     pub(crate) refresh_token: String,
@@ -213,14 +230,31 @@ pub(crate) struct SignedIn {
 }
 
 /// A token response as a sign-in: its refresh token, and whose it is, asked of `service`
-/// at `endpoints` through `http`, on a drive made with the new access token. Only the drive
-/// is needed: it is the identity guard's check. The email names the account and its secret.
-pub(crate) async fn confirm(tokens: TokenResponse, service: CloudService, endpoints: &ServiceEndpoints, http: &HttpClient) -> Result<SignedIn, SignInFailure> {
+/// at `endpoints` through `http`, on a drive made with the new access token. Only the identity
+/// guard's check is needed: the drive, or, for an account whose drive is a SharePoint library
+/// (`is_library`), the person, who may have no drive of their own; a personal account is refused. The email names the account and
+/// its secret.
+pub(crate) async fn confirm(tokens: TokenResponse, service: CloudService, is_library: bool, endpoints: &ServiceEndpoints, http: &HttpClient) -> Result<SignedIn, SignInFailure> {
     let Some(refresh_token) = tokens.refresh_token.clone() else { return Err(SignInFailure::NoRefreshToken) };
     let drive = connect(service, endpoints, Arc::new(StaticToken::new(tokens.access_token.clone())), http).open_alone();
-    let (drive_id, identity) = tokio::join!(drive.read_drive_id(), drive.read_identity());
-    let drive = drive_id.map_err(|e| SignInFailure::Unidentified { detail: e.to_string() })?;
-    let identity = Identity { drive, email: identity.ok().map(|identity| identity.address).filter(|e| !e.is_empty()) };
+    let unidentified = |detail: String| SignInFailure::Unidentified { detail };
+    let said = |text: String| Some(text).filter(|text| !text.is_empty());
+    let identity = if is_library {
+        let identity = drive.read_identity().await.map_err(|e| unidentified(e.to_string()))?;
+        if identity.kind == Some(k1drive_cloud::AccountKind::Personal) {
+            return Err(SignInFailure::NoLibraries);
+        }
+        let person = said(identity.person).ok_or_else(|| unidentified(format!("{} did not say who signed in", service.company())))?;
+        Identity { drive: None, person: Some(person), email: said(identity.address) }
+    } else {
+        let (drive_id, identity) = tokio::join!(drive.read_drive_id(), drive.read_identity());
+        let drive = drive_id.map_err(|e| match e {
+            k1drive_cloud::CloudError::NotFound => SignInFailure::NoOwnDrive,
+            other => unidentified(other.to_string()),
+        })?;
+        let (person, email) = identity.map(|identity| (identity.person, identity.address)).unwrap_or_default();
+        Identity { drive: Some(drive), person: said(person), email: said(email) }
+    };
     Ok(SignedIn { tokens, refresh_token, identity })
 }
 

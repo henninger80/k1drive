@@ -46,7 +46,7 @@ use async_trait::async_trait;
 use k1drive_cloud::timestamps::format_rfc3339;
 use k1drive_cloud::{
     ByteRange, ByteRanges, CaseOnlyRename, ChangeCursor, ChangeFeedFrom, ChangePage, ChangePageEnd, CloudCapabilities, CloudChange, CloudDrive, CloudError, CloudIdentity, CloudItemId, CloudItemKind,
-    CloudItemState, ContentHasher, ContentRead, ContentTag, DriveId, FileRevision, HashKind, ItemMove, NameRefusal, NameRule, PushChannel, PushChannelOffer, Quota, QuotaState, RestoreGate, RevisionId, RevisionRestore, Thumbnail,
+    CloudItemState, ContentHasher, ContentRead, ContentTag, DriveId, FileRevision, HashKind, ItemMove, NameRefusal, NameRule, PushChannel, PushChannelOffer, Quota, QuotaState, RestoreGate, RevisionId, RevisionRestore, StoredContent, Thumbnail,
     ThumbnailSize, UnfinishedUpload, UploadPart, UploadPartAnswer, UploadProgress, UploadSession, UploadTarget, WriteKind, WritePrecondition,
 };
 use serde_json::{json, Map, Value};
@@ -74,6 +74,7 @@ static CAPABILITIES: CloudCapabilities = CloudCapabilities {
     push_channel: PushChannelOffer::NotOffered,
     byte_ranges: ByteRanges::Served,
     case_only_rename: CaseOnlyRename::Direct,
+    stored_content: StoredContent::AsSent,
     upload_part_size: UPLOAD_PART_SIZE,
 };
 
@@ -303,7 +304,7 @@ impl CloudDrive for GoogleDrive {
     }
 
     /// Google documents no name it refuses: only one its requests cannot carry.
-    fn refuse_name(&self, name: &OsStr) -> Option<NameRefusal> {
+    fn refuse_name(&self, name: &OsStr, _is_in_root: bool) -> Option<NameRefusal> {
         name.to_str().is_none().then_some(NameRefusal::NotUtf8)
     }
 
@@ -322,8 +323,9 @@ impl CloudDrive for GoogleDrive {
 
     async fn read_identity(&self) -> Result<CloudIdentity, CloudError> {
         let about = self.client.about().await.map_err(to_cloud_error)?;
-        // Google says no kind of account: no scope of it needs a consent of its own.
-        Ok(CloudIdentity { display_name: about.user.display_name, address: about.user.email_address, kind: None })
+        // Google says no kind of account: no scope of it needs a consent of its own. Nor is the
+        // person asked for: a Google account has one drive, so no two share a sign-in.
+        Ok(CloudIdentity { person: String::new(), display_name: about.user.display_name, address: about.user.email_address, kind: None })
     }
 
     async fn read_drive_id(&self) -> Result<DriveId, CloudError> {
@@ -467,7 +469,7 @@ impl CloudDrive for GoogleDrive {
             }
         };
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64);
-        Ok(UploadSession { address, expires_at: Some(now + SESSION_LIFETIME_SECONDS), size })
+        Ok(UploadSession { address, expires_at: Some(now + SESSION_LIFETIME_SECONDS), size, mtime })
     }
 
     /// The last part of an upload into an existing file goes only after the item is read again

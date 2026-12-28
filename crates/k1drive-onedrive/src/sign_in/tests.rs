@@ -49,27 +49,31 @@ fn each_mode_asks_for_its_own_scope() {
     assert!(is_read_only(ACCESS_SCOPES.for_mode(false)) && !is_read_only(ACCESS_SCOPES.for_mode(true)));
 }
 
-/// The consent to reach all files is the mode's wider permission in the grant, however
-/// Microsoft spells it; `Files.ReadWrite.All` holds it for a read-only account too, and
-/// `Files.Read.All` alone does not for a read-write one. Each mode's scope asks it, reads as
-/// having it, and is read-only exactly when the mode is.
+/// The consent to reach all files is the mode's own `Files` permission with `.All` in the grant,
+/// however Microsoft spells it. A library is found with `Sites.Read.All` beside it, or beside the
+/// permission to change every file, which reads them too. Each mode's scope asks what it needs,
+/// reads as having it, and is read-only exactly when the mode is.
 #[test]
-fn the_consent_to_reach_all_files_is_read_from_every_wider_permission_of_the_mode() {
+fn what_a_grant_reaches_is_read_from_the_wider_permissions_of_the_mode() {
     assert_eq!((ALL_FILES_SCOPES, ALL_FILES_READ_WRITE_SCOPES), ("Files.Read.All User.Read offline_access", "Files.ReadWrite.All User.Read offline_access"));
-    for (granted, read_only, read_write) in [
-        ("Files.Read.All User.Read offline_access", true, false),
-        ("https://graph.microsoft.com/files.read.all https://graph.microsoft.com/User.Read", true, false),
-        ("Files.ReadWrite.All User.Read", false, true),
-        ("Files.Read.All Files.ReadWrite.All User.Read", true, true),
-        ("Files.Read Files.ReadWrite User.Read offline_access", false, false),
-        ("Files.Read.All.Other", false, false),
-        ("", false, false),
+    // Each for a read-only account and for a read-write one.
+    for (granted, all_files, libraries) in [
+        ("Files.Read.All User.Read offline_access", (true, false), (false, false)),
+        ("Files.ReadWrite.All User.Read", (false, true), (false, false)),
+        ("Files.Read.All Files.ReadWrite.All User.Read", (true, true), (false, false)),
+        ("https://graph.microsoft.com/files.read.all https://graph.microsoft.com/SITES.READ.ALL", (true, false), (true, false)),
+        ("Files.ReadWrite.All Sites.Read.All User.Read", (false, true), (true, true)),
+        ("Sites.Read.All Files.Read Files.ReadWrite", (false, false), (false, false)),
+        ("Files.Read.All.Other Sites.Read.All", (false, false), (false, false)),
+        ("", (false, false), (false, false)),
     ] {
-        assert_eq!((is_all_files_granted(granted, false), is_all_files_granted(granted, true)), (read_only, read_write), "{granted:?}");
+        assert_eq!((is_all_files_granted(granted, false), is_all_files_granted(granted, true)), all_files, "{granted:?}");
+        assert_eq!((finds_libraries(granted, false), finds_libraries(granted, true)), libraries, "{granted:?}");
     }
-    let all_files = ACCESS_SCOPES.all_files.as_ref().expect("Microsoft has the consent");
-    assert!((all_files.is_granted)(all_files.read_only, false) && (all_files.is_granted)(all_files.read_write, true));
-    assert!(is_read_only(all_files.read_only) && grants_writes(all_files.read_write) && !grants_writes(all_files.read_only));
+    for asked in [ACCESS_SCOPES.all_files.as_ref().unwrap(), &LIBRARY_SEARCH_SCOPES] {
+        assert!((asked.is_granted)(asked.read_only, false) && (asked.is_granted)(asked.read_write, true));
+        assert!(is_read_only(asked.read_only) && grants_writes(asked.read_write) && !grants_writes(asked.read_only));
+    }
 }
 
 /// A granted scope is read however Microsoft spells it: with the resource or without, in
@@ -99,4 +103,18 @@ async fn token_requests_go_to_the_tenants_endpoint() {
     let client = OAuthClient::new(HttpClient::direct(), mock_endpoints(&server).oauth_endpoints("contoso.onmicrosoft.com"), "cid".into(), SCOPES);
     client.exchange_code("the-code", "the-verifier", "http://localhost:1").await.unwrap();
     client.refresh("RT").await.unwrap();
+}
+
+/// `Files.Read` and `Files.ReadWrite` reach a person's own files, and no library: a library's
+/// account that is refused `Files.Read.All` has nothing left to ask.
+#[test]
+fn a_library_asks_for_all_files_and_nothing_narrower() {
+    let scopes = &LIBRARY_ACCESS_SCOPES;
+    assert_eq!((scopes.for_mode(false), scopes.for_mode(true)), (ALL_FILES_SCOPES, ALL_FILES_READ_WRITE_SCOPES));
+    assert_eq!(scopes.narrower(ALL_FILES_READ_WRITE_SCOPES), Some(ALL_FILES_SCOPES));
+    assert_eq!(scopes.narrower(ALL_FILES_SCOPES), None);
+    let grants = |scope| ((scopes.grants_reads)(scope), (scopes.grants_writes)(scope));
+    assert_eq!(grants("Files.Read Files.ReadWrite User.Read"), (false, false));
+    assert_eq!(grants("https://graph.microsoft.com/files.read.all User.Read"), (true, false));
+    assert_eq!(grants("Files.ReadWrite.All"), (false, true));
 }

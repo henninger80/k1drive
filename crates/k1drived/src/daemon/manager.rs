@@ -349,9 +349,10 @@ impl AccountManager {
             secrets,
             self.options.sign_in_timeout,
             &self.http,
+            self.siblings.find_connection_beside(&self.config.snapshot(), &entry.id).as_ref(),
         );
         self.siblings.add(&account);
-        let account_section = AccountSection::new(Arc::clone(&self.config), entry.id.clone(), entry.service, paths.folder_record.clone());
+        let account_section = AccountSection::new(Arc::clone(&self.config), entry.id.clone(), entry.drive_kind(), paths.folder_record.clone());
         let config = self.config.snapshot();
         // The folder asks its account for the sign-in, the one quota, the mode
         // worked out again when the folder finds that the account may not write, and tells it
@@ -456,6 +457,11 @@ impl AccountManager {
     /// account waits for the Secret Service.
     pub(crate) async fn remove(&self, path: &ObjectPath<'_>, connection: &Connection) -> Result<(), ManagerError> {
         let _changing = self.changing.lock().await;
+        self.remove_held(path, connection).await
+    }
+
+    /// [`remove`](Self::remove), called with `changing` held.
+    async fn remove_held(&self, path: &ObjectPath<'_>, connection: &Connection) -> Result<(), ManagerError> {
         let account = self.account(path).ok_or_else(|| ManagerError::NoAccount(path.to_string()))?;
         if self.config.is_poisoned() || self.config.secret_store().kind().is_none() {
             return Err(ManagerError::Failed(self.config.last_error()));
@@ -622,7 +628,7 @@ impl AccountManager {
             for (index, path) in given.iter().enumerate() {
                 let resolved = resolve_parent(path);
                 if let Some(account) = resolved.as_deref().and_then(|resolved| itself(&folders, &real, resolved)) {
-                    account_folder = (given.len() == 1).then(|| account.sync.service());
+                    account_folder = (given.len() == 1).then(|| account.sync.drive_kind());
                     continue;
                 }
                 let Some(account) = holder(&folders, path, resolved.as_deref()) else { continue };
@@ -794,6 +800,8 @@ fn itself<'a>(folders: &'a [(Arc<Account>, PathBuf)], real: &[Option<PathBuf>], 
     folders.iter().zip(real).find(|((_, root), real)| resolved == root || real.as_deref() == Some(resolved)).map(|((account, _), _)| account)
 }
 
+mod libraries;
+pub(crate) use libraries::LibraryPerson;
 mod manual_proxy;
 pub use manual_proxy::ProxyConfiguration;
 mod secret_service_wait;

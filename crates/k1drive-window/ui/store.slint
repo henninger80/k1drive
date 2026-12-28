@@ -60,14 +60,22 @@ export struct WindowData {
     newer-release: string,
     release-url: string,
     service-version-line: string,
-    // The service of the account shown, by name: OneDrive with none.
-    service: string,
-    // The service of the account being added, by name, and its company: Google Drive and Google.
-    adding-service: string,
+    // The drive of the account shown, by name: OneDrive with none; the drive itself where it begins
+    // a sentence, Your OneDrive or The library; and the storage that is full when it is.
+    drive: string,
+    drive-itself-first: string,
+    drive-storage: string,
+    // The drive being added, by name, and the company of its service: Google Drive and Google.
+    adding-drive: string,
     adding-company: string,
     // The page that says how to make the app registration a Google Drive signs in with.
     google-app-page: string,
     // The dialog open: freeUp, unpinAll, rename, anotherFolder, disconnect, serviceLog,
+    // signOut (the drives that sign out together),
+    // libraryAccount (who a SharePoint library is added with, and how it syncs), onedriveAccount
+    // (the same for a OneDrive, where someone signed in has none here),
+    // libraryApplication (the user's own app registration it is added with), addLibrary (the
+    // library, and its folder),
     // modeChoice (how an account being added syncs), ownApplication (adding a OneDrive with the
     // user's own app registration), appRegistration (changing it), googleDrive (adding a Google
     // Drive, with the app registration it signs in with), googleRegistration (changing that
@@ -157,6 +165,8 @@ export struct StatusData {
     headline: string,
     detail: string,
     trouble-line: string,
+    // Why a SharePoint library on two-way sync is read-only.
+    library-line: string,
     scan-line: string,
     // cancel-sign-in, sign-in, choose-folder, sync-anyway, or none. Cancel of a sign-in is of
     // one asked for elsewhere: the window's own waits under the card over the window.
@@ -255,7 +265,7 @@ export struct IssuesData {
     skipped-more: string,
 }
 
-// Account Settings of the account shown.
+// Drive Settings of the account shown.
 export struct AccountSettingsData {
     available: bool,
     signed-in: bool,
@@ -266,7 +276,16 @@ export struct AccountSettingsData {
 
     label: string,
     person: string,
-    email: string,
+    // The head of the sign-in's section: whose it is, while signed in.
+    signed-in-as: string,
+    // The other drives of the sign-in, a line each; empty with none.
+    also-used-by: string,
+    // Sign Out signs out other drives too, and asks first.
+    sign-out-asks: bool,
+    // The SharePoint library that is the drive, its site, and its page; empty for a person's own.
+    library: string,
+    site: string,
+    library-address: string,
     // The app registration it signs in with, in words; and its change.
     registration: string,
     change-registration-enabled: bool,
@@ -292,6 +311,41 @@ export struct AccountSettingsData {
 
     remove-enabled: bool,
     removing: bool,
+}
+
+// Someone signed in already whom a SharePoint library or a OneDrive can be added with: the object of an
+// account of theirs, their email, and a note.
+export struct PersonRow {
+    path: string,
+    name: string,
+    description: string,
+}
+
+// Add Library.
+export struct AddLibraryData {
+    // The sites are asked for; the text of the last search; why they could not be read; more
+    // sites than listed.
+    finding: bool,
+    searched: string,
+    find-error: string,
+    more: bool,
+    // The address of the library chosen or pasted, and the folder typed or picked.
+    chosen: string,
+    folder: string,
+    adding: bool,
+    add-error: string,
+    can-add: bool,
+}
+
+// One row of Add Library's list: a site, which opens to its libraries, or a library of the
+// site above it; `loading` and `error` while its libraries are read, or could not be.
+export struct LibraryChoiceRow {
+    kind: string,
+    site-id: string,
+    name: string,
+    address: string,
+    open: bool,
+    chosen: bool,
 }
 
 // Settings: the whole app's.
@@ -469,6 +523,10 @@ export global Store {
     in property <[FileRow]> unreadable-shared-folders;
 
     in property <AccountSettingsData> account-settings;
+    in property <AddLibraryData> add-library;
+    in property <[LibraryChoiceRow]> library-choices;
+    // The people signed in already whom the drive being added can be added with.
+    in property <[PersonRow]> people;
     in property <[string]> patterns;
     in property <AppSettingsData> app-settings;
     in property <SignInData> sign-in;
@@ -498,6 +556,11 @@ export global Store {
     // own: it stays for the next try while the window runs.
     in-out property <string> own-client-id;
     in-out property <string> own-tenant;
+    // Add SharePoint Library…: who it is added with, and how it syncs. Then what was chosen, there or
+    // for a OneDrive: the object of an account, another or anotherWithOwnApplication, and read-only or
+    // read-write.
+    callback add-sharepoint-library();
+    callback account-chosen(string, string);
     // Add Google Drive…: the dialog of the app registration it signs in with.
     callback add-google-drive();
     // The dialog of a Google app registration accepted, with its client ID and its client
@@ -571,7 +634,7 @@ export global Store {
     callback space-menu-free-up();
     callback space-menu-show-in-file-manager();
 
-    // Account Settings.
+    // Drive Settings.
     callback refresh-account-info();
     callback set-two-way(bool);
     callback allow-all-files();
@@ -582,6 +645,14 @@ export global Store {
     callback add-ignore-pattern(string);
     callback remove-ignore-pattern(string);
     callback sign-out();
+    // Add Library: a search, a site opened or closed, a library chosen or an address pasted, the
+    // folder typed, Choose… beside it, and Add.
+    callback library-search(string);
+    callback library-toggle-site(string);
+    callback library-choose(string);
+    callback library-folder-typed(string);
+    callback library-choose-folder();
+    callback add-chosen-library();
 
     // Settings.
     callback set-start-at-login(bool);

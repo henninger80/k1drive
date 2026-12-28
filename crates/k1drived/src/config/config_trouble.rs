@@ -15,10 +15,14 @@ pub enum AccountHold {
     SameId { other: String },
     SameLabel { other: String },
     /// The same account of the service: the same drive.
-    SameDrive { other: String, service: crate::cloud_service::CloudService },
+    SameDrive { other: String, drive: crate::cloud_service::DriveKind },
     /// A Google Drive account whose `client_id` is not a client ID of Google's, or that has a
     /// `tenant`: it cannot sign in.
     NotGoogleRegistration,
+    /// A library's: its section names no drive.
+    NoDrive,
+    /// A library's: another account has its drive.
+    SameLibrary { other: String },
     /// Its folder has the root id of the earlier account's folder.
     SameRoot { other: String },
     /// Its folder is, is inside, or contains the earlier account's folder.

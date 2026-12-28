@@ -3,9 +3,10 @@ use zbus::{OwnedObjectPath, Variant};
 use super::*;
 use crate::daemon_connection::DaemonEvent;
 use crate::properties::testing::of;
-use k1drive_text::CloudService;
+use k1drive_text::{CloudService, DriveKind};
 
 const FIRST: &str = "/io/github/kartas39/K1Drive/Accounts/aaaaaaaaaaaa";
+const SECOND: &str = "/io/github/kartas39/K1Drive/Accounts/bbbbbbbbbbbb";
 
 fn list(paths: &[&str]) -> AccountList {
     let mut list = AccountList::new(String::new(), "1", "c");
@@ -30,12 +31,31 @@ fn a_page_with_nothing_to_show_gives_way() {
     let empty = presence(true, false, false);
     assert_eq!(resolve(STATUS, empty), Some(SIGN_IN));
     assert_eq!(resolve(ACCOUNT_SETTINGS, empty), Some(SIGN_IN));
-    // No folder: Status and Account Settings, not Issues.
+    // No folder: Status and Drive Settings, not Issues.
     let no_folder = presence(true, true, false);
     assert_eq!(resolve(ISSUES, no_folder), Some(STATUS));
     assert_eq!(resolve(ACCOUNT_SETTINGS, no_folder), Some(ACCOUNT_SETTINGS));
     assert_eq!(resolve(ISSUES, presence(true, true, true)), Some(ISSUES));
     assert_eq!(resolve("elsewhere", no_folder), None);
+}
+
+/// Sign Out names every drive that stops, by its title; Disconnect of one says that the others stay.
+#[test]
+fn a_sign_out_names_the_drives_that_stop_and_a_disconnect_stops_one() {
+    let mut list = list(&[FIRST, SECOND]);
+    for (path, label) in [(FIRST, "anna@contoso.com"), (SECOND, "Marketing - Documents")] {
+        let account = &mut list.record_mut(path).unwrap().account;
+        (account.state, account.person, account.label) = ("signed-in".into(), "P1".into(), label.into());
+        account.email = "anna@contoso.com".into();
+    }
+    list.record_mut(SECOND).unwrap().account.library.0 = "Documents".into();
+    assert_eq!(
+        dialog_text(SIGN_OUT, &list, list.record(FIRST), ""),
+        "K1Drive signs out of anna@contoso.com, and these drives stop syncing until you sign in again:\n\n\
+         OneDrive — anna@contoso.com\nSharePoint — Marketing - Documents\n\nTheir folders stay with the files already downloaded."
+    );
+    let text = dialog_text("disconnect", &list, list.record(SECOND), "");
+    assert_eq!(text, "K1Drive forgets this drive on this device. Nothing in SharePoint is deleted. Your other drives with the same sign-in stay connected.");
 }
 
 /// A question that leaves the folder says first how many items wait to be sent, whatever they
@@ -47,27 +67,31 @@ fn a_question_that_leaves_the_folder_says_first_what_waits_to_be_sent() {
     let record = list.record_mut(FIRST).unwrap();
     record.folder.path = "/home/u/OneDrive".into();
     record.unsent.insert(UnsentPurpose::Prompt, 1);
-    let text = dialog_text("disconnect", list.record(FIRST), "");
+    let text = dialog_text("disconnect", &list, list.record(FIRST), "");
     let first = "1 item is waiting to be sent to OneDrive: new or changed files and folders, renames, deletions. If you go on, it is not sent.";
-    assert!(text.starts_with(&format!("{first}\n\nK1Drive stops syncing /home/u/OneDrive and signs out")), "{text}");
+    assert!(text.starts_with(&format!("{first}\n\nK1Drive stops syncing /home/u/OneDrive and forgets the drive")), "{text}");
     assert!(text.contains("stay there as local files"), "{text}");
     list.record_mut(FIRST).unwrap().unsent.insert(UnsentPurpose::Prompt, 3);
-    let text = dialog_text("anotherFolder", list.record(FIRST), "");
+    let text = dialog_text("anotherFolder", &list, list.record(FIRST), "");
     let first = "3 items are waiting to be sent to OneDrive: new or changed files and folders, renames, deletions. If you go on, they are not sent.";
     assert!(text.starts_with(&format!("{first}\n\nYou choose an empty folder")), "{text}");
     let record = list.record_mut(FIRST).unwrap();
     record.unsent.insert(UnsentPurpose::Prompt, 0);
     record.account.service = CloudService::GoogleDrive;
-    let text = dialog_text("anotherFolder", list.record(FIRST), "");
+    let text = dialog_text("anotherFolder", &list, list.record(FIRST), "");
     assert!(text.starts_with("You choose an empty folder, and your Google Drive moves there"), "{text}");
     list.record_mut(FIRST).unwrap().account.service = CloudService::OneDrive;
+    list.record_mut(FIRST).unwrap().account.library.0 = "Documents".into();
+    let text = dialog_text("anotherFolder", &list, list.record(FIRST), "");
+    assert!(text.starts_with("You choose an empty folder, and the library moves there"), "{text}");
+    list.record_mut(FIRST).unwrap().account.library.0.clear();
     let record = list.record_mut(FIRST).unwrap();
     record.folder.path.clear();
     record.unsent.clear();
-    let text = dialog_text("disconnect", list.record(FIRST), "");
-    assert_eq!(text, "K1Drive signs out of this account and forgets it on this device. Nothing in OneDrive is deleted.");
-    assert_eq!(dialog_text("serviceLog", None, "the log"), "the log");
-    assert_eq!(dialog_text("freeUp", list.record(FIRST), ""), "", "a dialog whose words are all its own");
+    let text = dialog_text("disconnect", &list, list.record(FIRST), "");
+    assert_eq!(text, "K1Drive forgets this drive on this device. Nothing in OneDrive is deleted.");
+    assert_eq!(dialog_text("serviceLog", &list, None, "the log"), "the log");
+    assert_eq!(dialog_text("freeUp", &list, list.record(FIRST), ""), "", "a dialog whose words are all its own");
 }
 
 #[test]
@@ -83,35 +107,38 @@ fn unpin_all_says_how_much_stays_downloaded() {
 }
 
 /// The card of a sign-in in the browser says what it is for, by the company in what the sign-in
-/// asks and the service in the rest, what Cancel leaves, and, for an app registration of the
+/// asks and the drive in the rest, what Cancel leaves, and, for an app registration of the
 /// user's own, what to do when the company refuses it.
 #[test]
 fn the_card_of_a_sign_in_says_what_it_waits_for_and_what_cancel_leaves() {
-    let wait = |kind, service, own_registration| BrowserWait { kind, account: None, service, own_registration, url: String::new() };
+    let wait = |kind, drive, own_registration| BrowserWait { kind, account: None, drive, own_registration, url: String::new() };
     assert_eq!(
-        browser_wait_text(&wait(BrowserSignIn::Adding, CloudService::OneDrive, false)),
+        browser_wait_text(&wait(BrowserSignIn::Adding, DriveKind::OneDrive, false)),
         (
             "Sign In in Your Browser".to_owned(),
             "K1Drive waits until you sign in to Microsoft in your browser. Cancel adds no account.".to_owned()
         )
     );
-    let (title, text) = browser_wait_text(&wait(BrowserSignIn::Again, CloudService::GoogleDrive, false));
+    let (title, text) = browser_wait_text(&wait(BrowserSignIn::Again, DriveKind::GoogleDrive, false));
     assert_eq!(title, "Sign In in Your Browser");
     assert_eq!(text, "K1Drive waits until you sign in to Google again in your browser. Cancel leaves the account signed out.");
-    let (title, text) = browser_wait_text(&wait(BrowserSignIn::TwoWay, CloudService::GoogleDrive, false));
+    let (title, text) = browser_wait_text(&wait(BrowserSignIn::TwoWay, DriveKind::GoogleDrive, false));
     assert_eq!(title, "Allow Two-Way Sync in Your Browser");
     assert_eq!(text, "K1Drive waits until you allow it, in your browser, to change your files in Google Drive. Cancel keeps the folder read-only.");
-    let (title, text) = browser_wait_text(&wait(BrowserSignIn::Registration, CloudService::OneDrive, true));
+    let (title, text) = browser_wait_text(&wait(BrowserSignIn::Registration, DriveKind::OneDrive, true));
     assert_eq!(title, "Sign In with the New App Registration");
     assert!(text.starts_with("K1Drive waits until you sign in to Microsoft with the new app registration in your browser. Cancel keeps"));
     assert!(text.ends_with("see “Your own app registration” in the user guide, then Cancel."));
-    let (_, text) = browser_wait_text(&wait(BrowserSignIn::Adding, CloudService::OneDrive, true));
+    let (_, text) = browser_wait_text(&wait(BrowserSignIn::Adding, DriveKind::OneDrive, true));
     assert!(text.ends_with("then Cancel."), "an adding with the user's own registration");
-    let (title, text) = browser_wait_text(&wait(BrowserSignIn::AllFiles, CloudService::OneDrive, false));
+    let (title, text) = browser_wait_text(&wait(BrowserSignIn::AllFiles, DriveKind::OneDrive, false));
     assert_eq!(title, "Allow Access in Your Browser");
     assert_eq!(
         text,
         "K1Drive waits until you allow it, in your browser, to reach the files shared with you and your organization's libraries. \
          Cancel keeps this account to its own files."
     );
+    let (title, text) = browser_wait_text(&wait(BrowserSignIn::Library, DriveKind::SharePoint, false));
+    assert_eq!(title, "Sign In in Your Browser");
+    assert!(text.ends_with("allow it to open your organization's SharePoint libraries. Cancel adds no library."), "{text}");
 }

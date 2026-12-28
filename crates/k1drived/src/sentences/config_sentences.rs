@@ -59,12 +59,14 @@ impl fmt::Display for AccountHold {
             AccountHold::BadId { id } => write!(f, "its id {id:?} is not 12 lowercase hexadecimal characters"),
             AccountHold::SameId { other } => write!(f, "its id is also the id of {other:?}"),
             AccountHold::SameLabel { other } => write!(f, "its label is also the label of {other:?}"),
-            AccountHold::SameDrive { other, service } => write!(f, "it is the same {} account as {other:?}", service.company()),
+            AccountHold::SameDrive { other, drive } => write!(f, "it is the same {} as {other:?}", drive.told_apart_by()),
             AccountHold::NotGoogleRegistration => write!(
                 f,
                 "a Google Drive account signs in with the client ID of an OAuth client of Google's, ending in \
                  .apps.googleusercontent.com, and no tenant"
             ),
+            AccountHold::NoDrive => write!(f, "it has no drive_id"),
+            AccountHold::SameLibrary { other } => write!(f, "it is the same library as {other:?}"),
             AccountHold::SameRoot { other } => write!(f, "its folder has the root id of the folder of {other:?}"),
             AccountHold::NestedFolder { folder, other, other_folder } => write!(
                 f,

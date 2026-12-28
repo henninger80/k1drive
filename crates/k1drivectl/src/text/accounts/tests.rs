@@ -1,4 +1,4 @@
-use k1drive_text::CloudService;
+use k1drive_text::DriveKind;
 use k1drive_dbus::sign_in::{ALREADY_ADDED, CANCELLED, FAILED, SIGNED_IN};
 
 use super::*;
@@ -22,21 +22,32 @@ fn a_sign_in_with_a_device_code_prints_the_code_and_its_address() {
     assert_eq!(works_for(1), "1 second");
 }
 
+/// `logout` names the drives that signed out with the one chosen, when there are.
+#[test]
+fn a_sign_out_names_the_drives_it_took_along() {
+    assert_eq!(signed_out_text("Personal", &[]), "Signed out of Personal.\n");
+    let libraries = ["Marketing - Documents".to_owned(), "Projects - Documents".to_owned()];
+    assert_eq!(
+        signed_out_text("anna@contoso.com", &libraries),
+        "Signed out of anna@contoso.com, and of what signs in with it: Marketing - Documents, Projects - Documents.\n"
+    );
+}
+
 /// Each way `account add` ends, a sign-in with a device code's included: what the daemon says
 /// of an expired code or a declined sign-in is the reason nothing was added.
 #[test]
 fn each_end_of_account_add_is_said() {
     assert_eq!(
-        added_text(SIGNED_IN, "ann@outlook.com", CloudService::OneDrive),
+        added_text(SIGNED_IN, "ann@outlook.com", DriveKind::OneDrive),
         Ok("Signed in. The account is called ann@outlook.com (`k1drivectl account rename 'ann@outlook.com' <label>` \
             renames it).\n"
             .to_owned())
     );
     assert_eq!(
-        added_text(FAILED, "The code expired before the sign-in was finished.", CloudService::OneDrive),
+        added_text(FAILED, "The code expired before the sign-in was finished.", DriveKind::OneDrive),
         Err("the account was not added: The code expired before the sign-in was finished.".to_owned())
     );
-    assert_eq!(added_text(FAILED, "The sign-in was declined.", CloudService::OneDrive), Err("the account was not added: The sign-in was declined.".to_owned()));
-    assert_eq!(added_text(CANCELLED, "", CloudService::OneDrive), Err("another sign-in replaced this one. Nothing was added".to_owned()));
-    assert_eq!(added_text(ALREADY_ADDED, "Home", CloudService::OneDrive), Err("this OneDrive account is already added, as Home. Nothing was added".to_owned()));
+    assert_eq!(added_text(FAILED, "The sign-in was declined.", DriveKind::OneDrive), Err("the account was not added: The sign-in was declined.".to_owned()));
+    assert_eq!(added_text(CANCELLED, "", DriveKind::OneDrive), Err("another sign-in replaced this one. Nothing was added".to_owned()));
+    assert_eq!(added_text(ALREADY_ADDED, "Home", DriveKind::OneDrive), Err("this OneDrive account is already added, as Home. Nothing was added".to_owned()));
 }

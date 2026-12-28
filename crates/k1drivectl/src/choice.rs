@@ -1,4 +1,4 @@
-use k1drive_text::CloudService;
+use k1drive_text::DriveKind;
 use zbus::OwnedObjectPath;
 
 use crate::text::formats::shell_word;
@@ -12,12 +12,19 @@ pub struct AccountInfo {
     pub label: String,
     /// Empty until the account has signed in once.
     pub email: String,
-    /// The account's service (`Account.Service`).
-    pub service: CloudService,
+    /// The account's drive. A SharePoint library has the email of whoever added it.
+    pub drive: DriveKind,
+}
+
+impl AccountInfo {
+    fn is_library(&self) -> bool {
+        self.drive == DriveKind::SharePoint
+    }
 }
 
 /// The account `wanted` names: the one whose id is exactly `wanted`, or whose label or email
-/// is `wanted` whatever the case. The daemon refuses a label shaped like an id or already
+/// is `wanted` whatever the case. An email that is also the one of SharePoint libraries is the
+/// person's own drive's, where there is one: a library is named by its id or label. The daemon refuses a label shaped like an id or already
 /// used, but a label may be an email, which may be another account's, and a hand-edited
 /// `config.toml` can still give two accounts one label, or one account another's id as its
 /// label: so every account any of the three names counts, and `Err` holds them all when there
@@ -26,12 +33,11 @@ pub struct AccountInfo {
 pub fn resolve<'a>(accounts: &'a [AccountInfo], wanted: &str) -> Result<&'a AccountInfo, Vec<&'a AccountInfo>> {
     let wanted = wanted.trim();
     let lower = wanted.to_lowercase();
-    let named: Vec<&AccountInfo> = accounts
-        .iter()
-        .filter(|a| {
-            a.id == wanted || a.label.to_lowercase() == lower || (!a.email.is_empty() && a.email.to_lowercase() == lower)
-        })
-        .collect();
+    let by_itself = |a: &AccountInfo| a.id == wanted || a.label.to_lowercase() == lower;
+    let by_email = |a: &AccountInfo| !a.email.is_empty() && a.email.to_lowercase() == lower;
+    let own_drive = accounts.iter().any(|a| !a.is_library() && by_email(a));
+    let named: Vec<&AccountInfo> =
+        accounts.iter().filter(|a| by_itself(a) || (by_email(a) && !(a.is_library() && own_drive))).collect();
     match named.as_slice() {
         [one] => Ok(one),
         _ => Err(named),
@@ -118,7 +124,8 @@ impl std::fmt::Display for NoChoice {
 impl std::error::Error for NoChoice {}
 
 /// The account a command acts on: the one `wanted` names, with where the name
-/// came from; with no name, the only account there is.
+/// came from; with no name, the only account there is, or the only one that is no SharePoint
+/// library: with one OneDrive a command goes on as it did before a library was added beside it.
 pub fn choose<'a>(accounts: &'a [AccountInfo], wanted: Option<(&str, Source)>) -> Result<&'a AccountInfo, NoChoice> {
     let labels = || accounts.iter().map(|a| a.label.clone()).collect::<Vec<_>>();
     match wanted {
@@ -129,11 +136,15 @@ pub fn choose<'a>(accounts: &'a [AccountInfo], wanted: Option<(&str, Source)>) -
                 candidates: several.iter().map(|a| format!("{} ({})", a.label, a.id)).collect(),
             },
         }),
-        None => match accounts {
-            [] => Err(NoChoice::NoAccountYet),
-            [one] => Ok(one),
-            _ => Err(NoChoice::Several { labels: labels() }),
-        },
+        None => {
+            let own: Vec<&AccountInfo> = accounts.iter().filter(|a| !a.is_library()).collect();
+            match (accounts, own.as_slice()) {
+                ([], _) => Err(NoChoice::NoAccountYet),
+                ([one], _) => Ok(one),
+                (_, [one]) => Ok(one),
+                _ => Err(NoChoice::Several { labels: labels() }),
+            }
+        }
     }
 }
 

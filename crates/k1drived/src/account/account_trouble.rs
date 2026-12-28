@@ -30,6 +30,14 @@ pub enum SignInFailure {
     NoRefreshToken,
     /// The service did not say which drive the token is for: why.
     Unidentified { detail: String },
+    /// The person has no drive of their own at the service (no licence for OneDrive, say).
+    NoOwnDrive,
+    /// It is a personal account, which reaches no SharePoint library, and one was to be added.
+    NoLibraries,
+    /// The person, or their organization, did not allow finding and reaching its libraries.
+    LibrariesNotAllowed,
+    /// The wait for the sign-in that asks for them ended first.
+    LibrariesTimedOut,
     /// Microsoft gave no device code: why.
     DeviceCodeNotIssued { detail: String },
     /// The person declined the sign-in with the device code.
@@ -142,6 +150,8 @@ pub enum AccountTrouble {
     AppRegistration(AppRegistrationFailure),
     /// The account's name or its drive could not be read: why.
     ProfileNotRead { detail: String },
+    /// A sign-out of the sign-in the account shares did not delete its own key: why.
+    NotSignedOut { detail: String },
     /// The stored sign-in is gone.
     StoredSignInLost,
     /// What the token's refresh or the secret store said, as it said it.

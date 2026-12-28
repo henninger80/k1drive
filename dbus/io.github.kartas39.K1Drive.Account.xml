@@ -40,7 +40,9 @@
          To read-write: any account may be, it is the user's choice; refused
          NotSignedIn unless it is signed in, and Failed, before any URL,
          when no drive is recorded for it and it cannot be asked for now.
-         The sign-in asks for
+         Microsoft is asked first whether the person allowed it before: then
+         there is no URL, and the switch is made before the answer. Else the
+         sign-in asks for
          Files.ReadWrite; only once its token response grants that, for this
          account's own drive, does Mode become "read-write". A refused or
          failed sign-in changes nothing but LastError, a cancelled one
@@ -179,6 +181,10 @@
     <!-- The cloud drive service of the account: "onedrive" or
          "google-drive". It never changes. -->
     <property name="Service" type="s" access="read"/>
+    <!-- The SharePoint document library that is the account's drive, as (name,
+         name of its site, address of its page), as it was added; all empty
+         for a drive of the person's own. It never changes. -->
+    <property name="Library" type="(sss)" access="read"/>
     <!-- The account's app registration, which only SetAppRegistration and
          SetAppRegistrationWithSecret change: ClientId is its own client ID,
          empty for K1Drive's; Tenant is the tenant it signs in at, as
@@ -203,6 +209,18 @@
          SignOut, SetMode, SetAppRegistration, BeginAllFilesConsent and the
          token export are refused, saying why. -->
     <property name="State" type="s" access="read"/>
+    <!-- Why a SharePoint library that config.toml says is read-write is
+         read-only: "check-out", "approval" or "drafts" for a rule of its
+         owner that keeps what is sent to it from the others; "not-checked"
+         until SharePoint answered, and "not-said" when its answer did not
+         tell. Empty for any other account. A state, not an error: LastError
+         says nothing of it, and it ends by itself once the library takes
+         changes. -->
+    <property name="LibraryReadOnly" type="s" access="read"/>
+    <!-- Why two-way sync cannot be turned on for a SharePoint library,
+         whichever mode was chosen: "view-only", "check-out", "approval"
+         or "drafts". Empty when it can. -->
+    <property name="TwoWaySyncRuledOutBy" type="s" access="read"/>
     <property name="LastError" type="s" access="read"/>
     <!-- A switch to read-only that waits: the user asked for read-only
          while changes made here were unsent (SetMode). The account is
@@ -225,6 +243,11 @@
     <property name="AllFilesConsent" type="s" access="read"/>
     <property name="DisplayName" type="s" access="read"/>
     <property name="Email" type="s" access="read"/>
+    <!-- Who the account signs in as, as an id that says nothing by itself: the
+         accounts of one Service, ClientId, Tenant and Person share a sign-in,
+         and sign out together. It stays when the account signs out; empty
+         until it is known. -->
+    <property name="Person" type="s" access="read"/>
     <!-- The account's one quota, whoever reads it: the account's info (a
          sign-in, RefreshInfo) or the uploads' space check (Folder.Refresh,
          an upload OneDrive refused for lack of space, the check every 30

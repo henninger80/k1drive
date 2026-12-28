@@ -13,7 +13,7 @@ import { StatusPage } from "status.slint";
 import { IssuesPage } from "issues.slint";
 import { SpacePage } from "space.slint";
 import { AccountSettingsPage, SettingsPage, SignInPage } from "settings.slint";
-import { AppRegistrationDialog, FolderDialogSmoke, GoogleRegistrationDialog, ModeChoiceDialog, PromptDialog, RenameDialog, ServiceLogDialog, SignInWaitDialog, TypedFolderDialog } from "dialogs.slint";
+import { AddLibraryDialog, AppRegistrationDialog, FolderDialogSmoke, AccountChoiceDialog, GoogleRegistrationDialog, ModeChoiceDialog, PromptDialog, RenameDialog, ServiceLogDialog, SignInWaitDialog, TypedFolderDialog } from "dialogs.slint";
 
 export { K, Icons, Store, AccountSummary, QuotaLevel, WindowData, CardData, HistoryRow, ServiceData, StatusData, ReasonRow, FileRow, PerFileRow, ConflictRow, IssuesData, AccountSettingsData, AppSettingsData, SignInData, RegistrationCheck }
 
@@ -96,6 +96,9 @@ export component MainWindow inherits Window {
             add-own-application-requested => {
                 Store.add-own-application();
             }
+            add-sharepoint-library-requested => {
+                Store.add-sharepoint-library();
+            }
             add-google-drive-requested => {
                 Store.add-google-drive();
             }
@@ -169,6 +172,10 @@ export component MainWindow inherits Window {
                 root.drawer-open = false;
                 Store.add-own-application();
             }
+            add-sharepoint-library-requested => {
+                root.drawer-open = false;
+                Store.add-sharepoint-library();
+            }
             add-google-drive-requested => {
                 root.drawer-open = false;
                 Store.add-google-drive();
@@ -178,7 +185,7 @@ export component MainWindow inherits Window {
 
     if Store.window.dialog == "freeUp": PromptDialog {
         title: "Free Up Space?";
-        text: "Every downloaded file in the folder that is not open right now becomes online-only again, except what is always kept on this device and what waits to upload. Nothing is deleted from " + Store.window.service + "; a file downloads again when you open it.";
+        text: "Every downloaded file in the folder that is not open right now becomes online-only again, except what is always kept on this device and what waits to upload. Nothing is deleted from " + Store.window.drive + "; a file downloads again when you open it.";
         accept-text: "Free Up Space";
         accepted => {
             Store.accept-dialog();
@@ -209,6 +216,17 @@ export component MainWindow inherits Window {
             Store.close-dialog();
         }
     }
+    if Store.window.dialog == "signOut": PromptDialog {
+        title: "Sign Out?";
+        text: Store.window.dialog-text;
+        accept-text: "Sign Out";
+        accepted => {
+            Store.accept-dialog();
+        }
+        rejected => {
+            Store.close-dialog();
+        }
+    }
     if Store.window.dialog == "disconnect": PromptDialog {
         title: "Disconnect " + Store.accounts[Store.window.dialog-account].label + "?";
         text: Store.window.dialog-text;
@@ -216,6 +234,25 @@ export component MainWindow inherits Window {
         accepted => {
             Store.accept-dialog();
         }
+        rejected => {
+            Store.close-dialog();
+        }
+    }
+    if Store.window.dialog == "libraryAccount" || Store.window.dialog == "onedriveAccount": AccountChoiceDialog {
+        library: Store.window.dialog == "libraryAccount";
+        rejected => {
+            Store.close-dialog();
+        }
+    }
+    if Store.window.dialog == "libraryApplication": AppRegistrationDialog {
+        library: true;
+        client-id <=> Store.own-client-id;
+        tenant <=> Store.own-tenant;
+        rejected => {
+            Store.close-dialog();
+        }
+    }
+    if Store.window.dialog == "addLibrary": AddLibraryDialog {
         rejected => {
             Store.close-dialog();
         }

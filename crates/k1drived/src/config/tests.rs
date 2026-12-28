@@ -3,7 +3,7 @@ use std::path::Path;
 use k1drive_proxy::proxy_setting::{ProxyAddress, ProxyLogin, ProxyServer, ProxySetting};
 
 use super::*;
-use crate::cloud_service::CloudService;
+use crate::cloud_service::{CloudService, DriveKind};
 
 const CLIENT: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 
@@ -367,11 +367,11 @@ async fn the_list_refuses_the_read_write_token_export_and_nothing_else() {
     }
     // The mode is the user's choice, whatever the list says: an unlisted drive may be written to.
     let standing = |id: &AccountId| store.write_standing(id);
-    assert_eq!(standing(&real), Some(WriteStanding { mode: Mode::ReadWrite, recorded_drive: Some(drive("A1B2C3")), service: CloudService::OneDrive }));
+    assert_eq!(standing(&real), Some(WriteStanding { mode: Mode::ReadWrite, recorded_drive: Some(drive("A1B2C3")), service: CloudService::OneDrive, is_library: false }));
     assert!(standing(&real).unwrap().allows_writes());
-    assert_eq!(standing(&test), Some(WriteStanding { mode: Mode::ReadOnly, recorded_drive: Some(drive("7E57AB")), service: CloudService::OneDrive }));
+    assert_eq!(standing(&test), Some(WriteStanding { mode: Mode::ReadOnly, recorded_drive: Some(drive("7E57AB")), service: CloudService::OneDrive, is_library: false }));
     assert!(!standing(&test).unwrap().allows_writes(), "read-only is read-only");
-    assert_eq!(standing(&fresh), Some(WriteStanding { mode: Mode::ReadWrite, recorded_drive: None, service: CloudService::OneDrive }));
+    assert_eq!(standing(&fresh), Some(WriteStanding { mode: Mode::ReadWrite, recorded_drive: None, service: CloudService::OneDrive, is_library: false }));
     assert!(!standing(&fresh).unwrap().allows_writes(), "an account with no recorded drive is read-only");
     assert_eq!(standing(&id("000000000000")), None, "no such account");
 
@@ -424,7 +424,7 @@ async fn a_drive_another_account_has_is_not_recorded_again() {
     let store = open(&Paths::in_dir(dir.path()));
     let (a, b) = (store.add_account("A").unwrap().id, store.add_account("B").unwrap().id);
     assert_eq!(store.record_drive(&a, &drive("DA")).unwrap(), "DA");
-    assert_eq!(store.record_drive(&b, &drive("DA")), Err(ConfigError::DriveTaken { label: "A".into(), service: CloudService::OneDrive }));
+    assert_eq!(store.record_drive(&b, &drive("DA")), Err(ConfigError::DriveTaken { label: "A".into(), drive: DriveKind::OneDrive }));
     assert_eq!(store.account(&b).unwrap().drive_id, None, "nothing recorded");
     assert_eq!(store.record_drive(&a, &drive("DB")).unwrap(), "DA", "the drive recorded first stays");
 }
@@ -622,4 +622,89 @@ fn keys_this_version_no_longer_has_go_at_the_next_write() {
     for key in ["origin", "legacy_token", "migrate_files"] {
         assert!(!text.contains(key), "{text}");
     }
+}
+
+/// One sign-in is the same person with the same app registration: another person, another
+/// registration of the same person and an account whose person is not known are none of it, and an
+/// account whose person is not known has no neighbours, though another has none either.
+#[test]
+fn neighbours_are_the_same_person_with_the_same_app_registration() {
+    let with = |id: &str, person: &str, registration: AppRegistration| {
+        let mut account = AccountConfig { person: person.into(), ..account(id, id) };
+        account.set_app_registration(&registration);
+        account
+    };
+    let own = || AppRegistration::Own { client_id: CLIENT.into(), tenant: Tenant::Common };
+    let accounts = vec![
+        with("a", "P1", AppRegistration::BuiltIn),
+        with("b", "P1", own()),
+        with("c", "P1", AppRegistration::BuiltIn),
+        with("d", "P2", AppRegistration::BuiltIn),
+        with("e", "", AppRegistration::BuiltIn),
+        with("f", "", AppRegistration::BuiltIn),
+    ];
+    let config = Config { accounts, ..Config::default() };
+    let neighbours = |of: &str| config.find_neighbours(&id(of)).iter().map(|a| a.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(neighbours("a"), ["c"]);
+    assert_eq!(neighbours("c"), ["a"]);
+    for alone in ["b", "d", "e", "f", "gone"] {
+        assert_eq!(neighbours(alone), Vec::<String>::new(), "{alone}");
+    }
+}
+
+/// The person is written once it is known, in place of another, and never emptied.
+#[test]
+fn the_person_is_recorded_and_not_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(dir.path());
+    let store = open(&paths);
+    let id = store.add_account("Work").unwrap().id;
+    assert!(!std::fs::read_to_string(&paths.config_file).unwrap().contains("person"));
+    for (said, kept) in [("P1", "P1"), ("", "P1"), ("P2", "P2")] {
+        store.record_person(&id, said).unwrap();
+        assert_eq!(open(&paths).account(&id).unwrap().person, kept, "{said:?}");
+    }
+}
+
+fn library(id: &str, label: &str, drive_id: Option<&str>) -> AccountConfig {
+    let library = LibraryConfig { name: "Documents".into(), site: "Marketing".into(), web_url: "https://h.example/sites/Marketing/Shared%20Documents".into() };
+    AccountConfig { library: Some(library), drive_id: drive_id.map(drive), ..account(id, label) }
+}
+
+/// A library is an account whose entry says which library its drive is; an own drive's entry has
+/// no word of one.
+#[test]
+fn a_library_is_an_account_that_keeps_which_library_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&Paths::in_dir(dir.path()));
+    let accounts = vec![account("111111111111", "Ann"), library("222222222222", "Marketing", Some("b!L1"))];
+    store.update(|config| Ok::<_, ConfigError>(config.accounts = accounts.clone())).unwrap();
+    let written = std::fs::read_to_string(store.file()).unwrap();
+    assert_eq!(written.matches("library").count(), 1, "{written}");
+    assert_eq!(open(&Paths::in_dir(dir.path())).snapshot().accounts, accounts);
+    assert!(store.write_standing(&id("222222222222")).unwrap().is_library);
+}
+
+/// One library is one account, and a library with no drive recorded is none: a sign-in would not say
+/// which it is.
+#[test]
+fn a_library_that_repeats_another_or_names_no_drive_is_held() {
+    let accounts = vec![library("111111111111", "One", Some("b!L1")), library("222222222222", "Two", Some("b!L1")), library("333333333333", "Three", None)];
+    let config = Config { accounts, ..Config::default() };
+    assert_eq!(config.holds(), [None, Some(AccountHold::SameLibrary { other: "One".into() }), Some(AccountHold::NoDrive)]);
+}
+
+/// A library is called by its site and its name, cut to a label with its number.
+#[test]
+fn a_library_is_labelled_by_its_site_and_its_name() {
+    let mut config = Config { accounts: vec![account("111111111111", "marketing - documents")], ..Config::default() };
+    let named = |site: &str, name: &str| LibraryConfig { name: name.into(), site: site.into(), web_url: String::new() };
+    let new = id("222222222222");
+    assert_eq!(library_label(&config, &new, &named("Sales", "Documents")), "Sales - Documents");
+    assert_eq!(library_label(&config, &new, &named("", "A/B")), "A B");
+    assert_eq!(library_label(&config, &new, &named("Marketing", "Documents")), "Marketing - Documents 2");
+    let long = "x".repeat(60);
+    config.accounts[0].label = "x".repeat(40);
+    assert_eq!(library_label(&config, &new, &named("", &long)), format!("{} 2", "x".repeat(38)));
+    assert_eq!(library_label(&config, &new, &named("", "/")), "SharePoint");
 }

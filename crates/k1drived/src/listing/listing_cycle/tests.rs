@@ -28,6 +28,7 @@ pub(in crate::listing) fn make_cycle(store: &Store, drive: Arc<dyn CloudDrive>, 
     ListingCycle::new(ListingCycleSetup {
         drives: CloudDrives::new(drive),
         shared_folder_states: Arc::new(SharedFolderStates::new(Arc::new(crate::clock::unix_now))),
+        sending_holds: Arc::new(SendingHolds::new(Arc::clone(sync_plan_wake))),
         store: store.clone(),
         sync_plan_wake: Arc::clone(sync_plan_wake),
         state: state.clone(),
@@ -517,7 +518,7 @@ async fn a_next_page_of_this_cycle_that_the_cloud_refuses_fails_the_cycle_and_is
 async fn the_plan_is_woken_after_every_page_and_when_the_listing_ends() {
     let folder = ListedFolder::start().await;
     let after_listing = Arc::new(tokio::sync::Notify::new());
-    let cycle = ListingCycle::new(ListingCycleSetup { drives: CloudDrives::new(folder.graph.drive()), shared_folder_states: Arc::clone(&folder.fixture.shared_folder_states), store: folder.fixture.store.clone(), sync_plan_wake: Arc::clone(&folder.fixture.sync_plan_wake), state: folder.state.clone(), drive_record: None, neighbours: None, report: Report::nowhere(), after_listing: Some(Arc::clone(&after_listing)) });
+    let cycle = ListingCycle::new(ListingCycleSetup { drives: CloudDrives::new(folder.graph.drive()), shared_folder_states: Arc::clone(&folder.fixture.shared_folder_states), sending_holds: Arc::clone(&folder.fixture.sending_holds), store: folder.fixture.store.clone(), sync_plan_wake: Arc::clone(&folder.fixture.sync_plan_wake), state: folder.state.clone(), drive_record: None, neighbours: None, report: Report::nowhere(), after_listing: Some(Arc::clone(&after_listing)) });
 
     cycle.run(&CancellationToken::new()).await.expect("the cycle");
 
@@ -822,7 +823,7 @@ fn drive_source(cycle: &ListingCycle) -> ListingSource {
 }
 
 fn make_cycle_of_account(folder: &ListedFolder, drive_record: DriveRecord) -> Arc<ListingCycle> {
-    ListingCycle::new(ListingCycleSetup { drives: CloudDrives::new(folder.graph.drive()), shared_folder_states: Arc::clone(&folder.fixture.shared_folder_states), store: folder.fixture.store.clone(), sync_plan_wake: Arc::clone(&folder.fixture.sync_plan_wake), state: folder.state.clone(), drive_record: Some(drive_record), neighbours: None, report: Report::nowhere(), after_listing: None })
+    ListingCycle::new(ListingCycleSetup { drives: CloudDrives::new(folder.graph.drive()), shared_folder_states: Arc::clone(&folder.fixture.shared_folder_states), sending_holds: Arc::clone(&folder.fixture.sending_holds), store: folder.fixture.store.clone(), sync_plan_wake: Arc::clone(&folder.fixture.sync_plan_wake), state: folder.state.clone(), drive_record: Some(drive_record), neighbours: None, report: Report::nowhere(), after_listing: None })
 }
 
 #[tokio::test]
@@ -877,6 +878,7 @@ impl ListedFolder {
         folder.cycle = ListingCycle::new(ListingCycleSetup {
             drives: CloudDrives::of_connection(&folder.graph.connection()),
             shared_folder_states: Arc::clone(&folder.fixture.shared_folder_states),
+            sending_holds: Arc::clone(&folder.fixture.sending_holds),
             store: folder.fixture.store.clone(),
             sync_plan_wake: Arc::clone(&folder.fixture.sync_plan_wake),
             state: folder.state.clone(),
@@ -952,6 +954,44 @@ async fn a_shared_folders_cycle_lists_it_at_its_shortcut_and_reads_its_access() 
     assert_eq!(folder.graph.with(|cloud| cloud.count("GET", "permissions")), 1, "the access is not due again");
 }
 
+/// A whole library behind the shortcut: listed below the shortcut's directory, its root being that
+/// directory. Whether it takes changes is asked at each cycle of a read-write account, in place of
+/// the access; the answer holds that folder and is kept in the rows, and the last one stands while
+/// the next does not come.
+#[tokio::test]
+async fn a_library_behind_a_shortcut_is_asked_whether_it_takes_changes_at_each_cycle() {
+    use k1drive_cloud::LibraryReadOnly::{CheckOut, NotChecked, ViewOnly};
+    let folder = ListedFolder::start_with_shared_folder().await;
+    let change_library = |change: &dyn Fn(&mut crate::fake_onedrive::Cloud)| folder.graph.with(|cloud| change(cloud.other_drive(SHARED_DRIVE)));
+    change_library(&|library| (library.is_library, library.requires_check_out) = (true, true));
+    folder.graph.with(|cloud| cloud.add_shortcut("L", "R", "Team", SHARED_DRIVE, "R"));
+    folder.run().await.expect("the account's cycle");
+    let library = || folder.shared_folder("R");
+    assert_eq!((library().drive_kind, library().is_drive_root, library().library_rule), (Some(DriveKind::SharePoint), true, Some(NotChecked)));
+    let states = &folder.fixture.shared_folder_states;
+    let run = async || {
+        states.follow(&folder.fixture.read_rows(|reader| reader.read_cloud_file_systems()));
+        folder.run_shared_folder(&library()).await.expect("the library's cycle");
+        assert_eq!(states.find(library().id).library_rule, library().library_rule, "the rows keep it");
+        assert_eq!(states.list_unwritable().contains(&library().id), library().library_rule.is_some());
+        library().library_rule
+    };
+
+    assert_eq!(run().await, Some(NotChecked), "a read-only account asks nothing");
+    let file = folder.item("T").and_then(|row| row.cloud).and_then(|cloud| cloud.place).map(|place| place.parent_local_item_id);
+    assert_eq!(file, Some(library().shown_at), "what is in the library's root is in the shortcut's directory");
+
+    states.set_account(crate::account::all_files_consent::AllFilesConsent::Given, true);
+    assert_eq!(run().await, Some(CheckOut));
+    folder.graph.with(|cloud| cloud.script("GET", "_api/web", wiremock::ResponseTemplate::new(500), 1));
+    assert_eq!(run().await, Some(CheckOut), "no answer");
+    change_library(&|library| library.requires_check_out = false);
+    assert_eq!(run().await, None);
+    change_library(&|library| library.share("R", "read"));
+    assert_eq!(run().await, Some(ViewOnly));
+    assert_eq!(folder.graph.with(|cloud| cloud.count("GET", "permissions")), 0, "the rights came with the rule");
+}
+
 /// A shared folder that refuses its listing, the first page or a later one, is its own trouble, and
 /// the account's cycle has none. Its listing is given up, which the plan is told: nothing waits for
 /// what may never end. The next cycle that ends clears the trouble, and lists all there is.
@@ -979,6 +1019,47 @@ async fn a_shared_folder_that_refuses_its_listing_is_its_own_trouble_and_its_lis
         assert_eq!(folder.fixture.shared_folder_states.find(shared.id).trouble, None);
         assert!(folder.item("T!x.txt").is_some_and(|file| file.cloud.is_some()));
     }
+}
+
+/// A refusal of the drive the account's folder is of, as the first request of a cycle and as a page:
+/// of a library its access is gone, or the library.
+#[tokio::test]
+async fn a_library_that_is_refused_says_so_and_holds_its_sending_until_it_gives_a_page() {
+    for (asked, status) in [("me/drive", 404), ("root/delta", 403)] {
+        let mut folder = ListedFolder::start_listed().await;
+        folder.state.update(|state| state.drive = DriveKind::SharePoint);
+        folder.cycle = ListingCycle::new(ListingCycleSetup {
+            drives: CloudDrives::new(folder.graph.library()),
+            shared_folder_states: Arc::clone(&folder.fixture.shared_folder_states),
+            sending_holds: Arc::clone(&folder.fixture.sending_holds),
+            store: folder.fixture.store.clone(),
+            sync_plan_wake: Arc::clone(&folder.fixture.sync_plan_wake),
+            state: folder.state.clone(),
+            drive_record: None,
+            neighbours: None,
+            report: Report::nowhere(),
+            after_listing: None,
+        });
+        folder.run().await.expect("the first cycle");
+        folder.fixture.sending_holds.set_listing_ended();
+        let holds = Arc::clone(&folder.fixture.sending_holds);
+        assert_eq!(holds.find(0), None);
+        folder.graph.with(|cloud| cloud.script("GET", asked, gone(status, "accessDenied"), 1));
+
+        assert_eq!(folder.run().await, Err(CycleError::LibraryRefused), "{asked}");
+        assert_eq!(folder.state.get().cycle.sync_trouble, Some(SyncTrouble::Cycle(CycleError::LibraryRefused)));
+        assert_eq!(holds.find(0), Some(crate::sync_parts::sending_holds::SendingHold::LibraryRefused));
+
+        folder.run().await.expect("its access is back");
+        assert_eq!((holds.find(0), folder.state.get().cycle.sync_trouble), (None, None));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_drive_that_is_no_library_is_a_drive_that_is_not_reached() {
+    let folder = ListedFolder::start_listed().await;
+    folder.graph.with(|cloud| cloud.script("GET", "me/drive", gone(403, "accessDenied"), 1));
+    assert!(matches!(folder.run().await, Err(CycleError::Offline(_))));
 }
 
 /// The cloud refuses the cursor of a shared folder, as it does when a directory is moved out of it

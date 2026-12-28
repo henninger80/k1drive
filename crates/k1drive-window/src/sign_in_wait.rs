@@ -2,19 +2,36 @@
 //! `Accounts.SignIn` (`SignInToService` for a service whose app registration has a secret) to the
 //! `SignInFinished` of its number, and how it ended ([`SignInEnd`]); and one that added nothing
 //! ([`FailedSignIn`]), with what it asked, to ask it again. What any sign-in the window asked
-//! for is, while it waits in the browser: [`BrowserSignIn`].
+//! for is, while it waits in the browser: [`BrowserSignIn`]. A sign-in for a SharePoint library
+//! (`Accounts.SignInForLibrary`) adds nothing itself: it ends ready to find the library with.
 
 use std::collections::HashMap;
 
 use k1drive_dbus::sign_in;
 use k1drive_text::CloudService;
+use zbus::OwnedObjectPath;
 
 use crate::app_registration::AppRegistration;
 
-/// What an adding asks `Accounts.SignIn` for: the service, the app registration, K1Drive's
-/// own when its client ID is empty, and the mode, read-only or read-write.
+/// What a sign-in of an adding is for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SignInPurpose {
+    /// The drive of the person who signs in: the account is made once they have.
+    #[default]
+    OwnDrive,
+    /// The OneDrive of the person of this account, which is a SharePoint library of theirs.
+    OwnDriveOf(OwnedObjectPath),
+    /// A SharePoint library, found and added with it: the person of this account signs in, or
+    /// whoever does in the browser.
+    Library(Option<OwnedObjectPath>),
+}
+
+/// What an adding asks `Accounts.SignIn`, `SignInBeside` or `SignInForLibrary` for: what it is for, the service,
+/// the app registration, K1Drive's own when its client ID is empty, and the mode, read-only or
+/// read-write.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignInRequest {
+    pub purpose: SignInPurpose,
     pub service: CloudService,
     pub registration: AppRegistration,
     pub mode: String,
@@ -32,6 +49,8 @@ pub struct FailedSignIn {
 pub enum BrowserSignIn {
     /// An account being added.
     Adding,
+    /// A SharePoint library being added: the sign-in it is found with.
+    Library,
     /// Sign In Again of an account signed out.
     Again,
     /// A switch to two-way sync: the user allows K1Drive to change the files.
@@ -56,6 +75,8 @@ pub enum ServiceBuild {
 pub enum SignInEnd {
     /// The account at this path was made, and is in `List`.
     Added(String),
+    /// The sign-in of this number is ready to find a SharePoint library with.
+    Ready(u32),
     /// Nothing was added; with why, when it is not the user's cancel.
     NotAdded(Option<String>),
 }
@@ -69,6 +90,9 @@ pub enum SignInStep {
     Open(String),
     /// `Accounts.CancelSignIn` of this number.
     Cancel(u32),
+    /// The sign-in of this number went through after Cancel was pressed: `Accounts.CancelSignIn`
+    /// of it, and the adding is over.
+    GiveUp(u32),
     /// The adding is over.
     End(SignInEnd),
 }
@@ -131,10 +155,18 @@ impl SignInWait {
         let early = self.early.remove(&number);
         self.early.clear();
         if let Some(early) = early {
-            return self.ended(early, present);
+            return self.ended(number, early, present);
+        }
+        // A sign-in for a library with no page needs none: no SignInFinished follows.
+        if url.is_empty() && matches!(self.request.purpose, SignInPurpose::Library(_)) {
+            return self.ready(number);
         }
         if self.cancel_requested {
             return SignInStep::Cancel(number);
+        }
+        // Nor does one for the drive of someone who allowed enough already: its SignInFinished comes.
+        if url.is_empty() {
+            return SignInStep::Wait;
         }
         self.url = url.clone();
         SignInStep::Open(url)
@@ -163,12 +195,21 @@ impl SignInWait {
                 self.early.insert(number, finished);
                 SignInStep::Wait
             }
-            Some(own) if own == number && self.awaited.is_none() => self.ended(finished, present),
+            Some(own) if own == number && self.awaited.is_none() => self.ended(number, finished, present),
             Some(_) => SignInStep::Wait,
         }
     }
 
-    fn ended(&mut self, finished: Finished, present: &dyn Fn(&str) -> bool) -> SignInStep {
+    /// The sign-in `number` can find libraries now.
+    fn ready(&self, number: u32) -> SignInStep {
+        if self.cancel_requested {
+            SignInStep::GiveUp(number)
+        } else {
+            SignInStep::End(SignInEnd::Ready(number))
+        }
+    }
+
+    fn ended(&mut self, number: u32, finished: Finished, present: &dyn Fn(&str) -> bool) -> SignInStep {
         match finished.outcome.as_str() {
             sign_in::SIGNED_IN => {
                 // List changes before the signal is sent; waited for all the same.
@@ -180,6 +221,7 @@ impl SignInWait {
                     SignInStep::Wait
                 }
             }
+            sign_in::READY => self.ready(number),
             sign_in::CANCELLED => SignInStep::End(SignInEnd::NotAdded(None)),
             sign_in::ALREADY_ADDED => {
                 SignInStep::End(SignInEnd::NotAdded(Some(format!("This account is already added as {}.", finished.message))))

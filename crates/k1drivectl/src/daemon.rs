@@ -77,7 +77,7 @@ impl Daemon {
                     id: account.id().await?,
                     label: account.label().await?,
                     email: account.email().await?,
-                    service: crate::read::service_of(&account).await?,
+                    drive: crate::read::drive_of(&account).await?,
                     path: path.clone(),
                 })
             };
@@ -103,7 +103,8 @@ impl Daemon {
     }
 
     /// The account a command acts on: the one `--account` names, else the one
-    /// `K1DRIVE_ACCOUNT` names, else the only account there is.
+    /// `K1DRIVE_ACCOUNT` names, else the only account there is, or the only one that is no
+    /// library.
     pub(crate) async fn chosen(&self, option: Option<&str>) -> anyhow::Result<Chosen> {
         let accounts = self.accounts().await?;
         self.check_loaded(&accounts).await?;
@@ -132,8 +133,8 @@ impl Daemon {
                 let sync = self.sync(&path).await?;
                 let root = sync.folder.path().await?;
                 let account = self.account(&path).await?;
-                let (label, service) = (account.label().await?, crate::read::service_of(&account).await?);
-                zbus::Result::Ok(Folder { root, label, service, sync })
+                let (label, drive) = (account.label().await?, crate::read::drive_of(&account).await?);
+                zbus::Result::Ok(Folder { root, label, drive, sync })
             };
             match read.await {
                 Ok(folder) => {
@@ -209,8 +210,8 @@ pub(crate) fn wanted(option: Option<&str>) -> Option<(&str, Source)> {
 pub(crate) struct Folder {
     pub(crate) root: String,
     pub(crate) label: String,
-    /// The service of the folder's account.
-    pub(crate) service: k1drive_text::CloudService,
+    /// The drive of the folder's account.
+    pub(crate) drive: k1drive_text::DriveKind,
     pub(crate) sync: FolderProxies<'static>,
 }
 

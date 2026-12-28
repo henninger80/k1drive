@@ -21,10 +21,10 @@ use k1drived::account::cache::AccountInfo;
 use k1drived::account::secret::SecretId;
 use k1drived::account::testing::{single_account, SecretMemoryStore};
 use k1drived::account::AccountService;
-use k1drived::config::{AccountId, ConfigStore, DriveId, Paths};
+use k1drived::config::{AccountId, ConfigError, ConfigStore, DriveId, Mode, Paths};
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const ALL_FILES: &str = "Files.Read.All User.Read offline_access";
 const READ_ONLY: &str = "Files.Read User.Read offline_access";
@@ -73,12 +73,12 @@ async fn mock_consent(server: &MockServer, drive_type: &str) {
         Mock::given(method("POST"))
             .and(path(TOKEN_PATH))
             .and(body_string_contains("grant_type=refresh_token"))
-            .and(body_string_contains(format!("scope={scope}+User.Read")))
+            .and(body_string_contains(format!("scope={}", scope.replace(" ", "+"))))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .with_priority(1)
+            .with_priority(2)
     };
-    refresh("Files.Read.All", json!({"access_token": "AT-ALL", "expires_in": 3600, "scope": ALL_FILES})).mount(server).await;
-    refresh("Files.Read", json!({"access_token": "AT-RO", "expires_in": 3600, "scope": READ_ONLY})).mount(server).await;
+    refresh(ALL_FILES, json!({"access_token": "AT-ALL", "expires_in": 3600, "scope": ALL_FILES})).mount(server).await;
+    refresh(READ_ONLY, json!({"access_token": "AT-RO", "expires_in": 3600, "scope": READ_ONLY})).mount(server).await;
 }
 
 /// The scope every refresh asked for so far, in order.
@@ -188,6 +188,33 @@ async fn an_organizations_account_reaches_all_files_once_its_consent_is_granted(
     assert_eq!(s.service.tokens().access_token().await.unwrap(), "AT-ALL");
     assert_eq!(refreshes(&s.server).await.last().unwrap(), ALL_FILES, "every refresh asks for it");
     assert_eq!(s.account.begin_all_files_consent().await.unwrap(), "", "given already: no sign-in");
+}
+
+/// The consent is withdrawn at Microsoft: the refresh that asks for it is refused, and the
+/// account gives it up and syncs on with what it may still do, signed in, its refresh token kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consent_that_was_withdrawn_is_given_up_and_the_account_stays_signed_in() {
+    let s = signed_in("business").await;
+    s.wait_for_consent("not-given").await;
+    let url = s.account.begin_all_files_consent().await.unwrap();
+    simulate_browser(&url, "code=all-code").await;
+    s.wait_for_consent("given").await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .and(body_string_contains("scope=Files.Read.All+"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(
+            json!({"error": "invalid_grant", "suberror": "consent_required", "error_codes": [65001], "error_description": "AADSTS65001"}),
+        ))
+        .with_priority(1)
+        .expect(1)
+        .mount(&s.server)
+        .await;
+    s.service.tokens().invalidate().await;
+    assert_eq!(s.service.tokens().access_token().await.unwrap(), "AT-RO");
+    s.wait_for_consent("not-given").await;
+    assert_eq!(s.account.state().await.unwrap(), "signed-in");
+    assert_eq!(s.refresh_token().as_deref(), Some("RT6"));
+    assert_eq!(s.kept().granted_scopes, READ_ONLY);
 }
 
 /// A consent that is cancelled, refused in the browser ("Need admin approval" among them),
@@ -349,4 +376,67 @@ async fn a_consent_held_beside_writes_is_given_to_a_read_only_account() {
     svc.tokens().access_token().await.unwrap();
     let asked = refreshes(&server).await;
     assert_eq!((asked.first().map(String::as_str), asked.last().map(String::as_str)), (Some(READ_ONLY), Some(ALL_FILES)), "the next refresh asks for it");
+}
+
+/// At a start each grant kept is asked for as it is, in either mode, and no permission it has not:
+/// one with all files of the other mode alone, as after a switch, has not the consent. The account
+/// stays signed in.
+#[tokio::test]
+async fn a_refresh_asks_for_what_the_grant_kept_has_and_no_more() {
+    const READ_WRITE: &str = "Files.ReadWrite User.Read offline_access";
+    const ALL_FILES_READ_WRITE: &str = "Files.ReadWrite.All User.Read offline_access";
+    let (none, all) = (AllFilesConsent::NotGiven, AllFilesConsent::Given);
+    for (mode, kept, asked, standing) in [
+        (Mode::ReadOnly, READ_ONLY, READ_ONLY, none),
+        (Mode::ReadOnly, ALL_FILES, ALL_FILES, all),
+        (Mode::ReadWrite, READ_WRITE, READ_WRITE, none),
+        (Mode::ReadWrite, ALL_FILES_READ_WRITE, ALL_FILES_READ_WRITE, all),
+        (Mode::ReadWrite, "Files.ReadWrite Files.Read.All User.Read", READ_WRITE, none),
+    ] {
+        let server = MockServer::start().await;
+        // A refresh is granted what it asked for.
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .respond_with(|request: &Request| {
+                let scope = url::form_urlencoded::parse(&request.body).find(|(name, _)| name == "scope").unwrap().1.into_owned();
+                ResponseTemplate::new(200).set_body_json(json!({"access_token": "AT-RO", "expires_in": 3600, "scope": scope}))
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mock_consent(&server, "business").await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(dir.path());
+        let config = ConfigStore::open(&paths);
+        let id = config.add_account("Work").unwrap().id;
+        config.record_drive(&id, &DriveId::new("D1").unwrap()).unwrap();
+        let set_mode = |account: &mut k1drived::config::AccountConfig| {
+            account.mode = mode;
+            Ok::<_, ConfigError>(())
+        };
+        config.update_account(&id, set_mode).unwrap();
+        let info = AccountInfo {
+            email: "test@outlook.com".into(),
+            granted_scopes: kept.into(),
+            drive_id: "D1".into(),
+            account_kind: "organization".into(),
+            ..AccountInfo::default()
+        };
+        k1drived::account::cache::save(&paths.account(&id).unwrap().account_cache, &info).unwrap();
+        let svc = single_account(dir.path(), endpoints(&server), Arc::new(RefreshTokenMemoryStore::with_token("RT0")), Duration::from_secs(5)).await.unwrap();
+        svc.startup().await;
+        wait_for(svc.state(), |s| s.display_name == "Test User").await;
+        svc.tokens().invalidate().await;
+        svc.tokens().access_token().await.unwrap();
+        let state = svc.state().get();
+        assert_eq!((state.mode, state.state.as_str(), state.all_files_consent), (mode, "signed-in", standing), "{kept}");
+        if standing == none {
+            let url = svc.begin_all_files_consent().await.unwrap();
+            let wanted = if mode == Mode::ReadWrite { ALL_FILES_READ_WRITE } else { ALL_FILES };
+            assert!(url.contains(&format!("scope={}", wanted.replace(' ', "+"))), "{kept}: the page asks for what the mode lacks: {url}");
+        }
+        let refreshes = refreshes(&server).await;
+        assert!(refreshes.len() > 1 && refreshes.iter().all(|scope| scope == asked), "{kept}: {refreshes:?}");
+    }
 }

@@ -68,6 +68,17 @@ fn fetching_reads_the_account_and_each_interface_of_its_folder() {
     assert_eq!(effects.calls, vec![AccountCall::FetchAccount { then_mode_call: None }, AccountCall::FetchSync { round: 1 }]);
 }
 
+/// An account whose drive is a SharePoint library is named by it, not by OneDrive.
+#[test]
+fn a_librarys_account_is_named_sharepoint() {
+    let mut record = record();
+    record.apply(changed(k1drive_dbus::ACCOUNT_INTERFACE_NAME, [("Label", Variant::from("Marketing - Documents")), ("Library", Variant::from(("", "", "")))]));
+    assert_eq!((record.is_library(), record.title().as_str()), (false, "OneDrive — Marketing - Documents"));
+    let library = ("Documents", "Marketing", "https://contoso.sharepoint.com/sites/Marketing");
+    record.apply(changed(k1drive_dbus::ACCOUNT_INTERFACE_NAME, [("Library", Variant::from(library))]));
+    assert_eq!((record.is_library(), record.title().as_str()), (true, "SharePoint — Marketing - Documents"));
+}
+
 #[test]
 fn every_interface_answering_makes_the_folder_available_and_loads_its_lists() {
     let mut record = record();
@@ -215,6 +226,32 @@ fn two_way_sync_waits_in_the_browser_until_the_mode_turns() {
     assert!(record.sign_in_url.is_empty());
 }
 
+/// Allowed before, two-way sync is on by the time `SetMode` answers: no browser is opened or waited for.
+#[test]
+fn two_way_sync_allowed_before_waits_for_no_browser() {
+    for (mode, library_read_only) in [(READ_WRITE, ""), (READ_ONLY, "not-checked")] {
+        let mut record = available();
+        record.set_mode(READ_WRITE, false);
+        let effects = record.apply(AccountEvent::ModeSet { call: 1, mode: READ_WRITE.into(), answer: Ok(String::new()) });
+        assert_eq!(effects.open, None);
+        assert_eq!(effects.calls, vec![AccountCall::FetchAccount { then_mode_call: Some(1) }]);
+        assert!(!record.mode_sign_in_pending());
+        let properties = of([("Mode", Variant::from(mode)), ("LibraryReadOnly", Variant::from(library_read_only))]);
+        record.apply(AccountEvent::AccountFetched { then_mode_call: Some(1), properties: Ok(properties) });
+        assert!(record.switching_to.is_empty() && record.sign_in_url.is_empty());
+        assert_eq!((record.account.mode.as_str(), record.account.library_read_only.as_str()), (mode, library_read_only));
+    }
+}
+
+#[test]
+fn two_way_sync_ends_on_a_library_that_takes_no_changes() {
+    let mut record = available();
+    record.set_mode(READ_WRITE, false);
+    record.apply(AccountEvent::ModeSet { call: 1, mode: READ_WRITE.into(), answer: Ok("https://x".into()) });
+    record.apply(changed(k1drive_dbus::ACCOUNT_INTERFACE_NAME, [("LibraryReadOnly", Variant::from("not-checked"))]));
+    assert!(record.switching_to.is_empty() && record.sign_in_url.is_empty());
+}
+
 #[test]
 fn two_way_sync_ends_on_a_last_error() {
     let mut record = available();
@@ -314,10 +351,10 @@ fn the_service_gone_ends_a_sign_in_and_says_so() {
 #[test]
 fn modes_refused_otherwise_name_the_mode_and_the_message() {
     let error = CallError { name: "io.github.kartas39.K1Drive.Error.Failed".into(), message: "no drive".into(), values: Default::default() };
-    assert_eq!(mode_refusal_text(READ_WRITE, &error, CloudService::OneDrive), "Two-way sync was not turned on: no drive");
-    assert_eq!(mode_refusal_text(READ_ONLY, &error, CloudService::OneDrive), "Read-only was not turned on: no drive");
+    assert_eq!(mode_refusal_text(READ_WRITE, &error, DriveKind::OneDrive), "Two-way sync was not turned on: no drive");
+    assert_eq!(mode_refusal_text(READ_ONLY, &error, DriveKind::OneDrive), "Read-only was not turned on: no drive");
     let error = CallError { name: "io.github.kartas39.K1Drive.Error.ModeNotGranted".into(), message: String::new(), values: Default::default() };
-    assert!(mode_refusal_text(READ_WRITE, &error, CloudService::OneDrive).starts_with("This account's sign-in does not allow"));
+    assert!(mode_refusal_text(READ_WRITE, &error, DriveKind::OneDrive).starts_with("This account's sign-in does not allow"));
 }
 
 #[test]

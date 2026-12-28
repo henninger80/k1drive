@@ -3,16 +3,18 @@
 
 use std::rc::Rc;
 
+use k1drive_text::DriveKind;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::account_record::AccountRecord;
 use crate::app::{App, Dialog};
 use crate::settings_view::{account_settings, app_settings, sign_in};
 use crate::space_page::SpaceLayout;
 use crate::space_view;
 use crate::status_view::{self, StatusInput};
-use crate::window_view::{self, Presence};
+use crate::window_view::{self, Presence, LIBRARY_ACCOUNT, ONEDRIVE_ACCOUNT};
 use crate::{
-    account_summary, app_registration, issues_view, AccountSettingsData, AccountSummary, AppSettingsData, ConflictRow, FileRow,
+    account_summary, app_registration, issues_view, library_view, people_view, AccountSettingsData, AddLibraryData, PersonRow, LibraryChoiceRow, AccountSummary, AppSettingsData, ConflictRow, FileRow,
     HistoryRow, IssuesData, MainWindow, PerFileRow, ReasonRow, RemovedRow, ServiceData, SharedFolderRow, SignInData, SpaceCrumb, SpaceData,
     SpaceLabel, SpaceRow, SpaceSector, StatusData, Store, WindowData,
 };
@@ -42,6 +44,9 @@ pub struct View {
     /// its lists are made only then, and anew only for another layout.
     pub space_layout: Option<(Option<Rc<SpaceLayout>>, String)>,
     pub account_settings: AccountSettingsData,
+    pub add_library: AddLibraryData,
+    pub library_choices: Vec<LibraryChoiceRow>,
+    pub people: Vec<PersonRow>,
     pub patterns: Vec<SharedString>,
     pub app_settings: AppSettingsData,
     pub sign_in: SignInData,
@@ -63,7 +68,7 @@ impl View {
             Some(Dialog { refusal: Some(refusal), .. }) => refusal.reason.clone(),
             Some(dialog) => {
                 let account = dialog.account.as_ref().and_then(|path| list.record(path.as_str()));
-                window_view::dialog_text(&dialog.kind, account, &app.service.journal)
+                window_view::dialog_text(&dialog.kind, list, account, &app.service.journal)
             }
             None => String::new(),
         };
@@ -71,6 +76,7 @@ impl View {
         let current_index = record.and_then(|record| index_of(&record.path));
         let dialog_index = app.dialog.as_ref().and_then(|dialog| dialog.account.as_ref()).and_then(index_of);
         // The service of the account the dialog that asks how it syncs adds.
+        let drive = record.map(AccountRecord::drive_kind).unwrap_or_default();
         let adding = app.dialog.as_ref().map(|dialog| dialog.service).unwrap_or_default();
         let window = WindowData {
             page: app.page.into(),
@@ -86,8 +92,10 @@ impl View {
             newer_release: list.newer_release.0.as_str().into(),
             release_url: RELEASES_PAGE.into(),
             service_version_line: list.daemon_build_mismatch().into(),
-            service: record.map(|record| record.account.service).unwrap_or_default().name().into(),
-            adding_service: adding.name().into(),
+            drive: drive.name().into(),
+            drive_itself_first: drive.itself_first().into(),
+            drive_storage: drive.storage().into(),
+            adding_drive: DriveKind::from(adding).name().into(),
             adding_company: adding.company().into(),
             google_app_page: app_registration::GOOGLE_APP_PAGE.into(),
             dialog: match &app.dialog {
@@ -143,6 +151,13 @@ impl View {
             space_layout: (app.page == window_view::SPACE)
                 .then(|| (record.and_then(|record| record.space.layout.clone()), record.map(space_view::folder_name).unwrap_or_default())),
             account_settings: account_settings(list, record, &app.home),
+            add_library: library_view::add_library(list.library_finder.as_ref()),
+            library_choices: library_view::choices(list.library_finder.as_ref()),
+            people: match app.dialog.as_ref().map(|dialog| dialog.kind.as_str()) {
+                Some(LIBRARY_ACCOUNT) => people_view::for_library(list),
+                Some(ONEDRIVE_ACCOUNT) => people_view::for_onedrive(list),
+                _ => Vec::new(),
+            },
             patterns: record
                 .filter(|_| has_folder)
                 .map(|record| record.folder.ignore_patterns.iter().map(SharedString::from).collect())
@@ -183,6 +198,8 @@ pub struct Shown {
     skipped: Rc<VecModel<FileRow>>,
     unreadable_shared_folders: Rc<VecModel<FileRow>>,
     patterns: Rc<VecModel<SharedString>>,
+    library_choices: Rc<VecModel<LibraryChoiceRow>>,
+    people: Rc<VecModel<PersonRow>>,
     /// The per-file reasons as last shown: their files' lists are compared by content.
     per_file_shown: Vec<(PerFileRow, Vec<FileRow>)>,
     space_sectors: Rc<VecModel<SpaceSector>>,
@@ -208,6 +225,8 @@ impl Shown {
             skipped: Rc::default(),
             unreadable_shared_folders: Rc::default(),
             patterns: Rc::default(),
+            library_choices: Rc::default(),
+            people: Rc::default(),
             per_file_shown: Vec::new(),
             space_sectors: Rc::default(),
             space_labels: Rc::default(),
@@ -231,6 +250,8 @@ impl Shown {
         store.set_skipped(ModelRc::from(shown.skipped.clone()));
         store.set_unreadable_shared_folders(ModelRc::from(shown.unreadable_shared_folders.clone()));
         store.set_patterns(ModelRc::from(shown.patterns.clone()));
+        store.set_library_choices(ModelRc::from(shown.library_choices.clone()));
+        store.set_people(ModelRc::from(shown.people.clone()));
         shown
     }
 
@@ -251,6 +272,9 @@ impl Shown {
         }
         if store.get_account_settings() != view.account_settings {
             store.set_account_settings(view.account_settings);
+        }
+        if store.get_add_library() != view.add_library {
+            store.set_add_library(view.add_library);
         }
         if store.get_app_settings() != view.app_settings {
             store.set_app_settings(view.app_settings);
@@ -282,6 +306,8 @@ impl Shown {
         sync_rows(&self.skipped, view.skipped);
         sync_rows(&self.unreadable_shared_folders, view.unreadable_shared_folders);
         sync_rows(&self.patterns, view.patterns);
+        sync_rows(&self.library_choices, view.library_choices);
+        sync_rows(&self.people, view.people);
         // A reason's files are a list of their own: compared by what they hold.
         let per_file: Vec<(PerFileRow, Vec<FileRow>)> =
             view.per_file.into_iter().map(|row| { let files = row.files.iter().collect(); (row, files) }).collect();

@@ -32,6 +32,14 @@ pub async fn start_daemon_signing_in(bus: &TestBus, dir: &Path, server: &wiremoc
     start_daemon_with(bus, dir, k1drived::daemon::manager::no_drive(), endpoints).await
 }
 
+/// [`start_daemon_signing_in`], whose accounts' folders and libraries show the drives of
+/// `server`, through the tokens it gave.
+pub async fn start_daemon_syncing(bus: &TestBus, dir: &Path, server: &wiremock::MockServer) -> k1drived::daemon::startup::Daemon {
+    let base = url::Url::parse(&format!("{}/", server.uri())).unwrap();
+    let endpoints = k1drived::cloud_service::ServiceEndpoints::at(&base);
+    start_daemon_with(bus, dir, k1drived::daemon::manager::own_drive(), endpoints).await
+}
+
 async fn start_daemon_with(
     bus: &TestBus,
     dir: &Path,
@@ -112,6 +120,33 @@ pub async fn mock_identity(server: &wiremock::MockServer, code: &str, token: &st
         .and(path("/me/drive"))
         .and(header("authorization", format!("Bearer {token}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": drive, "quota": {"used": 1u64, "total": 2u64}})))
+        .mount(server)
+        .await;
+}
+
+/// The holder of `token` is the person `id`, whom a library's account is known by. Before
+/// [`mock_identity`], which names nobody.
+pub async fn mock_person(server: &wiremock::MockServer, token: &str, id: &str) {
+    use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    wiremock::Mock::given(method("GET"))
+        .and(path("/me"))
+        .and(header("authorization", format!("Bearer {token}")))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"id": id, "displayName": "Ann", "mail": "ann@contoso.com"})))
+        .mount(server)
+        .await;
+}
+
+/// Every refresh answers the token AT1, which grants `scope`, and a refresh token of its own.
+pub async fn mock_refresh(server: &wiremock::MockServer, scope: &str) {
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, method, path_regex};
+    wiremock::Mock::given(method("POST"))
+        .and(path_regex(r"^/[^/]+/oauth2/v2\.0/token$"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "AT1", "expires_in": 3600, "refresh_token": "R-NEXT", "scope": scope
+        })))
         .mount(server)
         .await;
 }

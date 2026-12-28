@@ -1,6 +1,6 @@
-use k1drive_text::CloudService;
+use k1drive_text::DriveKind;
 use k1drive_dbus::overall::{Overall, Reason};
-use super::{decide_read_only_asked, mode_shown_text, read_only_asked_text, status_text, AccountStatus, ReadOnlyAsked};
+use super::{decide_read_only_asked, mode_shown_text, read_only_asked_text, read_write_done_text, read_write_unchanged_text, status_text, AccountStatus, ReadOnlyAsked};
 
 /// `status` says a newer release with its page, and nothing when there is none.
 #[test]
@@ -46,7 +46,7 @@ fn the_local_scan_line_says_how_far_it_got_or_when_it_last_finished() {
 fn sync_status_prints_every_line_of_a_folder_that_shows_onedrive() {
     let now = 1_000_000;
     let status = super::FolderStatus {
-        service: CloudService::OneDrive,
+        drive: DriveKind::OneDrive,
         path: "/home/u/OneDrive".into(),
         state: Some("ready".into()),
         last_error: "one file could not be placed".into(),
@@ -93,8 +93,8 @@ fn sync_status_prints_every_line_of_a_folder_that_shows_onedrive() {
          Local scan:             last finished 5 min ago (took 40 s)\n\
          Waiting to upload:      {waiting}\n\
          Blocked:                1 (see `{p} sync not-uploaded`)\n\
-         Removed here:           12 items of /home/u/OneDrive/Trips are still in the owner's OneDrive (`{p} sync delete-removed <path>` deletes there too, `{p} sync restore-removed <path>` brings back)\n\
-         Removed here:           1 item of /home/u/OneDrive/Team is still in the owner's OneDrive (`{p} sync delete-removed <path>` deletes there too, `{p} sync restore-removed <path>` brings back)\n\
+         Removed here:           12 items of /home/u/OneDrive/Trips are still in the cloud (`{p} sync delete-removed <path>` deletes for everyone, `{p} sync restore-removed <path>` brings back)\n\
+         Removed here:           1 item of /home/u/OneDrive/Team is still in the cloud (`{p} sync delete-removed <path>` deletes for everyone, `{p} sync restore-removed <path>` brings back)\n\
          Waiting for space:      {space}\n\
          Too big for the space:  1 (see `{p} sync upload-queue`)\n\
          Paused until:           resumed (`{p} sync resume`)\n\
@@ -104,7 +104,7 @@ fn sync_status_prints_every_line_of_a_folder_that_shows_onedrive() {
          Always on this device:  7 (12.0 MiB)\n\
          Conflicts:              1 (see `{p} sync conflicts`)\n",
         waiting = crate::text::uploads::waiting_text(2, 2048),
-        space = crate::text::uploads::space_waiting_text(4, 1 << 30, CloudService::OneDrive),
+        space = crate::text::uploads::space_waiting_text(4, 1 << 30, DriveKind::OneDrive),
     );
     assert_eq!(super::sync_status_text(&status, p, now), expected);
 
@@ -169,11 +169,30 @@ Mode:       read-only
     assert!(!built_in.contains("Client ID:") && !built_in.contains("Tenant:"), "{built_in}");
 }
 
+/// A SharePoint library says which it is, and where its page is.
+#[test]
+fn status_shows_which_library_it_is() {
+    let account = super::AccountStatus {
+        label: Some("Marketing - Documents".into()),
+        drive: DriveKind::SharePoint,
+        library: Some(super::Library { name: "Documents".into(), site: "Marketing".into(), address: "https://contoso.sharepoint.com/sites/m/Docs".into() }),
+        ..Default::default()
+    };
+    assert_eq!(
+        status_text(&account, true),
+        "Label:      Marketing - Documents
+Service:    SharePoint
+Library:    Documents, of the site Marketing
+Address:    https://contoso.sharepoint.com/sites/m/Docs
+"
+    );
+}
+
 /// A Google Drive account has its client ID in `status` and no tenant, which Google has not.
 #[test]
 fn status_shows_a_google_drive_registration_without_a_tenant() {
     let account = super::AccountStatus {
-        service: CloudService::GoogleDrive,
+        drive: DriveKind::GoogleDrive,
         label: Some("ann@gmail.com".into()),
         state: Some("signed-in".into()),
         overall: Some(Reason::UpToDate.into()),
@@ -197,15 +216,15 @@ Client ID:  1234-abc.apps.googleusercontent.com (your own app registration)
 fn the_registration_shown_is_status_lines_or_the_built_in_one() {
     let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
     assert_eq!(
-        super::registration_shown_text("", id, "consumers", CloudService::OneDrive),
+        super::registration_shown_text("", id, "consumers", DriveKind::OneDrive),
         "Client ID:  0f8fad5b-d9cb-469f-a165-70867728950e (your own app registration)\nTenant:     consumers\n"
     );
     assert_eq!(
-        super::registration_shown_text("Work: ", id, "", CloudService::OneDrive),
+        super::registration_shown_text("Work: ", id, "", DriveKind::OneDrive),
         "Work:\nClient ID:  0f8fad5b-d9cb-469f-a165-70867728950e (your own app registration)\n\
          Tenant:     common (any organization and personal accounts)\n"
     );
-    assert_eq!(super::registration_shown_text("Work: ", "", "", CloudService::OneDrive), "Work: K1Drive's own app registration\n");
+    assert_eq!(super::registration_shown_text("Work: ", "", "", DriveKind::OneDrive), "Work: K1Drive's own app registration\n");
 }
 
 /// `account app-registration` with no option, for a Google Drive account: its client ID alone.
@@ -213,7 +232,7 @@ fn the_registration_shown_is_status_lines_or_the_built_in_one() {
 fn the_registration_shown_of_a_google_drive_account_has_no_tenant() {
     let id = "1234-abc.apps.googleusercontent.com";
     assert_eq!(
-        super::registration_shown_text("", id, "", CloudService::GoogleDrive),
+        super::registration_shown_text("", id, "", DriveKind::GoogleDrive),
         "Client ID:  1234-abc.apps.googleusercontent.com (your own app registration)\n"
     );
 }
@@ -222,7 +241,7 @@ fn the_registration_shown_of_a_google_drive_account_has_no_tenant() {
 /// sentence of `Trouble` is printed for the reasons that are about it, and for no other.
 #[test]
 fn the_overall_line_says_the_state_in_words_by_the_reason() {
-    let text = |reason: Reason, trouble: &str| super::overall_text(&reason.into(), trouble, 0, CloudService::OneDrive);
+    let text = |reason: Reason, trouble: &str| super::overall_text(&reason.into(), trouble, 0, DriveKind::OneDrive);
     assert_eq!(text(Reason::UpToDate, ""), "ok — up to date");
     assert_eq!(text(Reason::SignedOut, ""), "offline — signed out of OneDrive");
     assert_eq!(
@@ -251,12 +270,12 @@ fn the_overall_line_says_the_state_in_words_by_the_reason() {
         assert!(said.insert(line.clone()), "{line} is said for two reasons");
     }
     // The wait OneDrive asked for, with what is left of it.
-    assert_eq!(super::overall_text(&Reason::Throttled.into(), "", 300, CloudService::OneDrive), "paused — OneDrive asked to wait: 5 min left");
-    assert_eq!(super::overall_text(&Reason::Throttled.into(), "", 45, CloudService::OneDrive), "paused — OneDrive asked to wait: 45 s left");
+    assert_eq!(super::overall_text(&Reason::Throttled.into(), "", 300, DriveKind::OneDrive), "paused — OneDrive asked to wait: 5 min left");
+    assert_eq!(super::overall_text(&Reason::Throttled.into(), "", 45, DriveKind::OneDrive), "paused — OneDrive asked to wait: 45 s left");
     // A reason of a newer daemon is printed as it is spelled, under the state it came with.
     let newer = Overall { state: "warning".into(), reason: "on-fire".into() };
-    assert_eq!(super::overall_text(&newer, "", 0, CloudService::OneDrive), "warning — on-fire");
-    assert_eq!(super::overall_text(&newer, "part of the folder is scanned", 0, CloudService::OneDrive), "warning — on-fire");
+    assert_eq!(super::overall_text(&newer, "", 0, DriveKind::OneDrive), "warning — on-fire");
+    assert_eq!(super::overall_text(&newer, "part of the folder is scanned", 0, DriveKind::OneDrive), "warning — on-fire");
 }
 
 /// `status` prints the same line under the sign-in's state.
@@ -302,13 +321,42 @@ fn a_switch_to_read_only_that_waits_is_shown_with_its_count() {
     let plain = AccountStatus { read_only_wish: None, ..failed.clone() };
     assert_eq!(status_text(&plain, false), "Service:    OneDrive\nMode:       read-write\nLast error: no network\n");
 
-    let shown = mode_shown_text("Test: ", "k1drivectl --account Test", "read-write", Some(3), "");
+    let shown = mode_shown_text("Test: ", "k1drivectl --account Test", "read-write", Some(3), "", "");
     assert!(shown.starts_with("Test: read-write\nSwitching to read-only: 3 changes still to send. "), "{shown}");
     assert!(shown.contains("`k1drivectl --account Test account mode read-only --force` switches now"), "{shown}");
     assert!(shown.contains("`k1drivectl --account Test account mode read-write` cancels"), "{shown}");
     assert!(!shown.contains("Last error"), "{shown}");
-    assert_eq!(mode_shown_text("", "k1drivectl", "read-only", None, ""), "read-only\n");
-    assert_eq!(mode_shown_text("", "k1drivectl", "read-only", None, "config.toml cannot be written"), "read-only\nLast error: config.toml cannot be written\n");
+    assert_eq!(mode_shown_text("", "k1drivectl", "read-only", None, "", ""), "read-only\n");
+    assert_eq!(mode_shown_text("", "k1drivectl", "read-only", None, "", "config.toml cannot be written"), "read-only\nLast error: config.toml cannot be written\n");
+}
+
+/// A library its owner's rule keeps read-only says so with its mode, and why.
+#[test]
+fn a_library_that_takes_no_changes_says_why() {
+    let library = AccountStatus { mode: Some("read-only".to_owned()), library_read_only: "check-out".to_owned(), ..AccountStatus::default() };
+    let why = "This library is read-only here: its owner requires files to be checked out before they are changed.";
+    let status = status_text(&library, false);
+    assert!(status.starts_with(&format!("Service:    OneDrive\nMode:       read-only (the library requires check-out)\n            {why}")), "{status}");
+    let shown = mode_shown_text("Test: ", "k1drivectl", "read-only", None, "check-out", "");
+    assert!(shown.starts_with(&format!("Test: read-only (the library requires check-out)\n{why}")), "{shown}");
+}
+
+/// A switch that is done never ends with words of a library that was not checked: they read as a failure.
+#[test]
+fn a_switch_to_read_write_that_is_done_says_so() {
+    assert_eq!(read_write_done_text(""), "Read-write: the folder's files can be changed.");
+    assert_eq!(read_write_done_text("not-checked"), "Two-way sync is on. It starts once SharePoint says that this library takes changes.");
+    assert!(read_write_done_text("check-out").starts_with("This library is read-only here"));
+}
+
+/// A switch to read-write that found nothing to switch says what the account was before it; one of
+/// an account that was read-only is no such switch.
+#[test]
+fn a_switch_to_read_write_that_changed_nothing_says_what_was() {
+    assert_eq!(read_write_unchanged_text(false, "read-only", ""), None);
+    assert_eq!(read_write_unchanged_text(false, "read-write", ""), Some("Already read-write."));
+    assert!(read_write_unchanged_text(true, "read-write", "").is_some_and(|said| said.contains("is cancelled")));
+    assert!(read_write_unchanged_text(false, "read-only", "check-out").is_some_and(|said| said.starts_with("This library is read-only here")));
 }
 
 /// `account mode read-only` says what came of it: switched, or waiting with the count and
@@ -346,7 +394,7 @@ fn the_wait_onedrive_asked_for_is_said_with_the_time_left_and_the_file_refused()
     let text = super::sync_status_text(&folder, "k1drivectl", 1_000_000);
     assert!(text.contains("Overall:                paused — OneDrive asked to wait: 4 min left\n"), "{text}");
     assert!(text.contains("Asked to wait:          4 min left: OneDrive asked for it; a file that is not downloaded cannot be read until then (not read meanwhile: /home/u/OneDrive/budget.xlsx)\n"), "{text}");
-    assert_eq!(super::asked_to_wait_text(30, "", CloudService::OneDrive), "30 s left: OneDrive asked for it; a file that is not downloaded cannot be read until then");
+    assert_eq!(super::asked_to_wait_text(30, "", DriveKind::OneDrive), "30 s left: OneDrive asked for it; a file that is not downloaded cannot be read until then");
     // No wait: no line.
     let calm = super::FolderStatus { retry_after: 0, retry_after_refusal: String::new(), overall: Some(Reason::Listing.into()), ..folder };
     assert!(!super::sync_status_text(&calm, "k1drivectl", 1_000_000).contains("Asked to wait:"));
@@ -355,12 +403,12 @@ fn the_wait_onedrive_asked_for_is_said_with_the_time_left_and_the_file_refused()
     assert!(super::status_text(&account, false).contains("Overall:    paused — OneDrive asked to wait: 4 min left\n"));
 }
 
-/// A Google Drive account: `status` names its service, and every line of the folder that names
+/// A Google Drive account: `status` names its drive, and every line of the folder that names
 /// the cloud names Google Drive, `Changes from Google Drive:` widening the column.
 #[test]
 fn a_google_drive_accounts_status_names_google_drive() {
     let account = super::AccountStatus {
-        service: CloudService::GoogleDrive,
+        drive: DriveKind::GoogleDrive,
         state: Some("signed-in".into()),
         overall: Some(Reason::Throttled.into()),
         retry_after: 30,
@@ -368,7 +416,7 @@ fn a_google_drive_accounts_status_names_google_drive() {
     };
     assert_eq!(status_text(&account, false), "Service:    Google Drive\nState:      signed-in\nOverall:    paused — Google Drive asked to wait: 30 s left\n");
     let folder = super::FolderStatus {
-        service: CloudService::GoogleDrive,
+        drive: DriveKind::GoogleDrive,
         path: "/home/u/Google Drive".into(),
         state: Some("ready".into()),
         source: "google-drive".into(),

@@ -4,9 +4,11 @@
 use k1drive_tree::{CloudChange, CloudContent, CloudItemKind, CloudItemState, CloudStep, FactStanding, Placement, Refusal, RefusedVersion, SkipReason, SyncStep, TemporaryName};
 
 use super::*;
+use k1drive_cloud::DriveKind;
+use k1drive_tree::CloudFileSystem;
 use crate::mount::item_fixture::{ItemFixture, START_TIME};
 
-fn facts() -> DaemonFacts {
+pub(crate) fn facts() -> DaemonFacts {
     DaemonFacts {
         items_with_running_step: BTreeSet::new(),
         destinations_of_running_steps: Vec::new(),
@@ -21,7 +23,7 @@ fn facts() -> DaemonFacts {
 }
 
 fn plan(fixture: &ItemFixture, facts: DaemonFacts) -> PlannedRound {
-    fixture.read_rows(move |items| plan_round(items, &facts, crate::fake_onedrive::unreached_drive().as_ref()))
+    fixture.read_rows(move |items| plan_round(items, &facts, &CloudDrives::new(crate::fake_onedrive::unreached_drive())))
 }
 
 /// The cloud refuses `item` for good as it is.
@@ -217,4 +219,31 @@ fn a_reserved_name_this_folder_did_not_give_stays_in_cant_be_shown() {
     assert!(fixture.find_item(listed.local_item_id).unwrap().local.is_none());
     let not_shown = fixture.read_rows(|items| items.list_items_not_shown(None, 10));
     assert_eq!(not_shown.iter().map(|item| (item.item.local_item_id, item.reason)).collect::<Vec<_>>(), [(listed.local_item_id, SkipReason::ReservedName)]);
+}
+
+/// Graph refuses `Forms` at a library's top, where its own pages are (#70): the folder's own top, or
+/// the directory a shortcut shows a whole library at. One to a folder in a library shows no top.
+#[tokio::test]
+async fn a_library_refuses_the_name_of_its_own_pages_in_its_root_alone() {
+    let graph = crate::fake_onedrive::FakeGraph::start().await;
+    let refusal = |drives: &CloudDrives, shared: &[CloudFileSystem], parent: i64, file_system: i64| {
+        let place = ItemPlace { parent_local_item_id: LocalItemId::new(parent), name: "Forms".into() };
+        find_name_refusal(drives, &CloudFileSystems::new(shared.to_vec()), &place, CloudFileSystemId::new(file_system))
+    };
+    let root = LocalItemId::ROOT.as_i64();
+    assert_eq!(refusal(&CloudDrives::new(graph.drive()), &[], root, 1), None);
+    let library = CloudDrives::new(graph.library());
+    assert_eq!(refusal(&library, &[], root, 1), Some(Reason::NameReserved));
+    assert_eq!(refusal(&library, &[], 77, 1), None);
+
+    let drives = CloudDrives::of_connection(&graph.connection());
+    let shared = |id: i64, drive: &str, shown_at: i64, is_drive_root: bool| {
+        let folder = CloudItemReference { drive_id: k1drive_tree::DriveId::new(drive).unwrap(), item_id: k1drive_tree::CloudItemId::new("T") };
+        drives.open(&folder.drive_id, Some(DriveKind::SharePoint));
+        CloudFileSystem { id: CloudFileSystemId::new(id), folder, shown_at: LocalItemId::new(shown_at), drive_kind: Some(DriveKind::SharePoint), library_rule: None, is_drive_root, inside: None }
+    };
+    let shared = [shared(2, "b!whole", 20, true), shared(3, "b!part", 30, false)];
+    assert_eq!(refusal(&drives, &shared, root, 1), None, "the account's own is a person's OneDrive");
+    assert_eq!(refusal(&drives, &shared, 20, 1), Some(Reason::NameReserved));
+    assert_eq!((refusal(&drives, &shared, 21, 2), refusal(&drives, &shared, 30, 1)), (None, None));
 }

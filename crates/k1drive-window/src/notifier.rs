@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use k1drive_dbus::rows::Event;
 use k1drive_dbus::DownloadFailure;
 use k1drive_reason::Reason;
-use k1drive_text::{download_failures, name_obstacle, removal_obstacle, CloudService};
+use k1drive_text::{download_failures, name_obstacle, removal_obstacle, DriveKind};
 use zbus::OwnedObjectPath;
 
 use crate::account_list::AccountList;
@@ -68,6 +68,9 @@ struct AccountWatch {
     state: String,
     sign_out_asked: bool,
     sign_out_due: Option<Instant>,
+    /// Its sign-out was told, by its own notice or by one of another drive of the sign-in, and
+    /// neither is signed in since.
+    sign_out_told: bool,
     windows: HashMap<&'static str, Window>,
 }
 
@@ -106,27 +109,18 @@ pub fn classify(kind: &str, detail: &str) -> Failure {
     }
 }
 
-/// Where the space an upload waits for is freed, in an account of `service`: Google's storage is
-/// the account's, shared by its services.
-fn space_place(service: CloudService) -> &'static str {
-    match service {
-        CloudService::OneDrive => "OneDrive",
-        CloudService::GoogleDrive => "the Google account's storage",
-    }
-}
-
-/// The notice of an event of the activity log of an account of `service`, if it has one.
-pub fn of_event(event: &Event, service: CloudService) -> Option<Notice> {
+/// The notice of an event of the activity log of an account of `drive`, if it has one.
+pub fn of_event(event: &Event, drive: DriveKind) -> Option<Notice> {
     let name = file_name(&event.path);
     let detail = event.detail.as_str();
-    let cloud = service.name();
+    let cloud = drive.name();
     let notice = match event.kind.as_str() {
         // The path is the directory, the detail what keeps it; rmdir itself could only say "not empty". Nothing to press.
         "not-removed-here" => Notice::new(
             "notRemovedHere",
             "notInFolder",
             "Folder not removed",
-            format!("{name} cannot be removed here. {}", removal_obstacle::text(detail, service)),
+            format!("{name} cannot be removed here. {}", removal_obstacle::text(detail, drive)),
             "",
         ),
         // The path is the name asked for, the detail what holds it.
@@ -134,7 +128,7 @@ pub fn of_event(event: &Event, service: CloudService) -> Option<Notice> {
             "nameTaken",
             "notInFolder",
             &format!("Name taken in {cloud}"),
-            format!("{name} can't be used here. {}", name_obstacle::text(detail, service)),
+            format!("{name} can't be used here. {}", name_obstacle::text(detail, drive)),
             "",
         ),
         // A file changed on both sides: the detail is the copy kept beside it.
@@ -158,14 +152,14 @@ pub fn of_event(event: &Event, service: CloudService) -> Option<Notice> {
                 "uploadFailed",
                 "cantUpload",
                 &format!("{cloud} is full"),
-                format!("{name} can't upload until there is space in {}.", space_place(service)),
+                format!("{name} can't upload until there is space in {}.", drive.storage()),
                 &event.path,
             ),
             Failure::Upload => Notice::new(
                 "uploadFailed",
                 "cantUpload",
                 "Can't upload",
-                format!("{name} can't upload. {}", upload_reason_text(detail, service)),
+                format!("{name} can't upload. {}", upload_reason_text(detail, drive)),
                 &event.path,
             ),
             Failure::Download => Notice::new(
@@ -175,7 +169,7 @@ pub fn of_event(event: &Event, service: CloudService) -> Option<Notice> {
                 if detail.is_empty() {
                     format!("{name} could not be downloaded.")
                 } else {
-                    format!("{name} could not be downloaded. {}", download_failures::text(detail, service))
+                    format!("{name} could not be downloaded. {}", download_failures::text(detail, drive))
                 },
                 "",
             ),
@@ -193,10 +187,10 @@ fn plural(count: u32, one: &str, many: &str) -> String {
     }
 }
 
-/// The summary of the notices gathered in `window`, of an account of `service`.
-fn summary(window: &Window, service: CloudService) -> Notice {
+/// The summary of the notices gathered in `window`, of an account of `drive`.
+fn summary(window: &Window, drive: DriveKind) -> Notice {
     let n = window.pending;
-    let cloud = service.name();
+    let cloud = drive.name();
     let mut notice = window.last.clone();
     notice.count = n;
     let text = match notice.event {
@@ -247,7 +241,7 @@ impl Notifier {
             notice.title = format!("{} — {}", notice.title, record.label());
         }
         let watch = self.watch(record);
-        flush(watch, record.account.service, now, out);
+        flush(watch, record.drive_kind(), now, out);
         match watch.windows.get_mut(notice.event) {
             None => {
                 watch.windows.insert(notice.event, Window { ends_at: now + WINDOW, pending: 0, last: notice.clone() });
@@ -264,17 +258,20 @@ impl Notifier {
     pub fn activity(&mut self, list: &AccountList, path: &OwnedObjectPath, event: &Event, now: Instant) -> Vec<Notice> {
         let mut out = Vec::new();
         if let Some(record) = list.record(path.as_str()) {
-            if let Some(notice) = of_event(event, record.account.service) {
+            if let Some(notice) = of_event(event, record.drive_kind()) {
                 self.post(list, record, notice, now, &mut out);
             }
         }
         out
     }
 
-    /// The user asked to sign `path` out: its sign-out is no news.
+    /// The user asked to sign `path` out: its sign-out is no news, nor that of the other drives of
+    /// its sign-in.
     pub fn sign_out_asked(&mut self, list: &AccountList, path: &OwnedObjectPath) {
         if let Some(record) = list.record(path.as_str()) {
-            self.watch(record).sign_out_asked = true;
+            for record in std::iter::once(record).chain(list.signed_out_with(record)) {
+                self.watch(record).sign_out_asked = true;
+            }
         }
     }
 
@@ -284,9 +281,14 @@ impl Notifier {
         let mut out = Vec::new();
         self.accounts.retain(|path, _| list.record(path.as_str()).is_some());
         for record in list.records() {
-            let watch = self.watch(record);
             // The account's state: a sign-out that is news is said after a moment.
-            let previous = std::mem::replace(&mut watch.state, record.account.state.clone());
+            let previous = std::mem::replace(&mut self.watch(record).state, record.account.state.clone());
+            if record.account.state == SIGNED_IN && previous != SIGNED_IN {
+                for drive in std::iter::once(record).chain(list.neighbours(record)) {
+                    self.watch(drive).sign_out_told = false;
+                }
+            }
+            let watch = self.watch(record);
             if record.account.state == SIGNED_OUT && previous == SIGNED_IN {
                 if std::mem::take(&mut watch.sign_out_asked) {
                     watch.sign_out_due = None;
@@ -307,8 +309,8 @@ impl Notifier {
                 continue;
             };
             let was_refused = std::mem::replace(&mut watch.wait_refusal, refused.clone());
-            let service = record.account.service;
-            let cloud = service.name();
+            let drive = record.drive_kind();
+            let cloud = drive.name();
             // The cloud turned full: said once for the account, never per file.
             if !was_full && full {
                 let notice = Notice::new(
@@ -317,7 +319,7 @@ impl Notifier {
                     &format!("{cloud} is full"),
                     format!(
                         "Nothing more is uploaded until there is space in {}. Free up space there, then choose Sync Now in K1Drive.",
-                        space_place(service)
+                        drive.storage()
                     ),
                     "",
                 );
@@ -340,24 +342,34 @@ impl Notifier {
         out
     }
 
+    /// The notice that `record` was signed out: one for all the drives of its sign-in, which each
+    /// find out in their own time.
+    fn tell_sign_out(&mut self, list: &AccountList, record: &AccountRecord, now: Instant, out: &mut Vec<Notice>) {
+        let others: Vec<&AccountRecord> = list.neighbours(record).collect();
+        for other in &others {
+            self.watch(other).sign_out_told = true;
+        }
+        let cloud = record.drive_kind().name();
+        let text = match others.as_slice() {
+            [] => format!("Sign in again to keep your {cloud} folder up to date."),
+            others => {
+                let titles: Vec<String> = others.iter().map(|other| other.title()).collect();
+                format!("Sign in again to keep it up to date, and with it: {}.", titles.join(", "))
+            }
+        };
+        self.post(list, record, Notice::new("signedOut", "status", &format!("Signed out of {cloud}"), text, ""), now, out);
+    }
+
     /// The summaries and sign-outs due at `now`.
     pub fn due(&mut self, list: &AccountList, now: Instant) -> Vec<Notice> {
         let mut out = Vec::new();
         for record in list.records() {
             let watch = self.watch(record);
-            let cloud = record.account.service.name();
-            flush(watch, record.account.service, now, &mut out);
+            flush(watch, record.drive_kind(), now, &mut out);
             if watch.sign_out_due.is_some_and(|due| now >= due) {
                 watch.sign_out_due = None;
-                if record.account.state == SIGNED_OUT {
-                    let notice = Notice::new(
-                        "signedOut",
-                        "status",
-                        &format!("Signed out of {cloud}"),
-                        format!("Sign in again to keep your {cloud} folder up to date."),
-                        "",
-                    );
-                    self.post(list, record, notice, now, &mut out);
+                if record.account.state == SIGNED_OUT && !std::mem::replace(&mut watch.sign_out_told, true) {
+                    self.tell_sign_out(list, record, now, &mut out);
                 }
             }
         }
@@ -366,8 +378,8 @@ impl Notifier {
 }
 
 /// Sends the summaries whose 10 seconds are over, and forgets the kinds that had nothing more;
-/// `service` is the account's.
-fn flush(watch: &mut AccountWatch, service: CloudService, now: Instant, out: &mut Vec<Notice>) {
+/// `drive` is the account's.
+fn flush(watch: &mut AccountWatch, drive: DriveKind, now: Instant, out: &mut Vec<Notice>) {
     watch.windows.retain(|_, window| {
         if window.ends_at > now {
             return true;
@@ -375,7 +387,7 @@ fn flush(watch: &mut AccountWatch, service: CloudService, now: Instant, out: &mu
         if window.pending == 0 {
             return false;
         }
-        out.push(summary(window, service));
+        out.push(summary(window, drive));
         window.pending = 0;
         window.ends_at = now + WINDOW;
         true

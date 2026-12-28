@@ -7,9 +7,13 @@ impl AccountService {
     ///
     /// - **To read-write**: any account may be, whatever its drive: it is the user's choice.
     ///   Refused `NotSignedIn` unless the account is signed
-    ///   in, and `Failed` when it has no drive recorded and the service does not say now which one
-    ///   it is. Nothing is written yet: a sign-in asking for `Files.ReadWrite` begins, and only
-    ///   when its token response grants that — for this account's own drive —
+    ///   in; `Failed` for a library SharePoint gave a reason of to stay read-only
+    ///   (`AccountSnapshot::find_what_rules_out_two_way_sync`), also where it was read-write by choice; and `Failed` when it has no drive recorded and the service does not say now which one
+    ///   it is. Microsoft is asked first whether the person allowed it before
+    ///   ([`sign_in_with_no_page`](Self::sign_in_with_no_page)): then there is no page, and the switch
+    ///   is made before the answer. Else nothing is written yet, and a sign-in asking for
+    ///   `Files.ReadWrite` begins. Either way only
+    ///   when the token response grants that — for this account's own drive —
     ///   are the refresh token stored and `mode = "read-write"` written; the
     ///   folder then follows `Mode`. A cancelled, refused or failed sign-in changes nothing
     ///   and says why in `LastError`; the account stays signed in, read-only. An account
@@ -22,7 +26,7 @@ impl AccountService {
     ///     to hold what is unsent and to take no change, and awaited
     ///     (`AccountFolder::hold_unsent_changes`); THEN the token that could write
     ///     dropped, and the next refresh
-    ///     asks for `Files.Read`, a subset of the grant: no sign-in. What was unsent
+    ///     asks for `Files.Read`, or, where that was never allowed, for what was: no sign-in. What was unsent
     ///     stays here, not sent and not lost, and is sent when the account is read-write
     ///     again. Nothing is dropped;
     ///   - something unsent, not forced: NOT refused, and not to be asked a second time.
@@ -69,25 +73,54 @@ impl AccountService {
         }
     }
 
-    /// [`set_mode`](Self::set_mode) to read-write: the sign-in it needs, which `start` starts
-    /// (`GrantRequest::Writes`).
+    /// [`set_mode`](Self::set_mode) to read-write: made at once where the person allowed it
+    /// before, else the sign-in it needs, which `start` starts (`GrantRequest::Writes`).
     async fn switch_to_read_write<A>(
         self: &Arc<Self>,
         start: impl AsyncFnOnce(OAuthClient) -> Result<(Attempt, A), SignInFailure>,
     ) -> Result<Option<A>, ModeError> {
+        let snapshot = self.state.get();
+        if let Some(reason) = snapshot.find_what_rules_out_two_way_sync().filter(|_| snapshot.state == SignInState::SignedIn) {
+            return Err(ModeError::Failed(WritesRefusal::Library(reason).said(snapshot.drive).to_string()));
+        }
         // An account that waits to switch to read-only is read-write still: the wish is taken back, and no sign-in is needed.
         if self.keeps_read_only_wish() {
             self.take_read_only_wish_back().await?;
             return Ok(None);
         }
-        let snapshot = self.state.get();
         if snapshot.state != SignInState::SignedIn {
             return Err(GrantRequest::Writes.not_signed_in());
         }
-        if snapshot.mode == Mode::ReadWrite {
+        // A library whose rules are not known was chosen to be read-write already, and allowed it.
+        if snapshot.mode == Mode::ReadWrite || snapshot.writes_refusal.as_ref().is_some_and(|refusal| refusal.of_library().is_some()) {
             return Ok(None);
         }
-        self.begin_grant_request(GrantRequest::Writes, snapshot, start).await.map(Some)
+        let start = async |oauth: OAuthClient| {
+            if let Some(tokens) = self.sign_in_with_no_page(oauth.scope()).await {
+                return Ok((Attempt::Given { oauth, tokens }, None));
+            }
+            let (attempt, told) = start(oauth).await?;
+            Ok((attempt, Some(told)))
+        };
+        self.begin_grant_request(GrantRequest::Writes, snapshot, start).await
+    }
+
+    /// The tokens of a sign-in for `scope`, which changes files, where Microsoft gives them
+    /// without asking the person: they allowed it before. `None` leads to the page: they did not,
+    /// or took it back, or Microsoft did not say. Google gives no refresh token but on its page.
+    async fn sign_in_with_no_page(&self, scope: &'static str) -> Option<TokenResponse> {
+        if self.service != CloudService::OneDrive {
+            return None;
+        }
+        let answer = tokio::time::timeout(attempt::ALLOWED_REQUEST_LIMIT, self.tokens.sign_in_as_allowed(scope)).await;
+        let why = match answer {
+            Ok(Ok(tokens)) if (self.scopes().grants_writes)(&tokens.granted(scope)) => return Some(tokens),
+            Ok(Ok(_)) => "it gave less than was asked for".to_owned(),
+            Ok(Err(why)) => why.to_string(),
+            Err(_) => format!("no answer within {} seconds", attempt::ALLOWED_REQUEST_LIMIT.as_secs()),
+        };
+        tracing::info!("the account {:?} needs a sign-in to be read-write: {why}", self.id);
+        None
     }
 
     /// Keeps the user's wish for read-only until nothing is unsent: written to
@@ -195,7 +228,9 @@ impl AccountService {
             return Ok(());
         }
         if let Some(uploads) = &uploads {
-            let pending = uploads.count_unsent_to_send().await;
+            // A library that takes no changes sends nothing the switch could wait for.
+            let sends_nothing = self.state.get().writes_refusal.is_some_and(|refusal| refusal.of_library().is_some());
+            let pending = if sends_nothing { 0 } else { uploads.count_unsent_to_send().await };
             // Asked while something is unsent and not forced, the switch is neither made nor refused: the wish is kept, and the switch is made when the folder says nothing is unsent.
             if let ReadOnlySwitch::KeepWish { unsent } = decide_read_only_switch(pending, force) {
                 return self.keep_read_only_wish(unsent).await;
@@ -331,8 +366,8 @@ impl AccountService {
 
 /// Why the account may not write to the cloud now, from `standing`, what `config.toml` says
 /// of its mode and drive (`ConfigStore::write_standing`; `None` when the file cannot be
-/// read), what its last token was granted, and the drive that token was last seen to reach
-/// (empty while none was). Pure: the one decision of it, which the account's mode,
+/// read), what its last token was granted, the drive that token was last seen to reach
+/// (empty while none was), and what is known of a library's rules. Pure: the one decision of it, which the account's mode,
 /// `LastError` and the folder's hold on sending all take. `None` when it may write, and for
 /// an account `config.toml` says is read-only: that is the user's choice, no refusal.
 /// Otherwise the first that holds:
@@ -343,25 +378,30 @@ impl AccountService {
 ///   write: signing in again cannot cure it;
 /// - the token was not granted `Files.ReadWrite`. Before a drive not seen yet: a sign-in
 ///   that grants writes also sees the drive, and no wait does;
-/// - which drive the token reaches has not been seen yet.
+/// - which drive the token reaches has not been seen yet;
+/// - the drive is a SharePoint library whose owner's rules keep what is sent to it from the
+///   others, or whose rules are not known (`library_rule`). Last: it needs no sign-in, and ends by itself.
+///
+/// Which drive the token reaches says nothing of a SharePoint library, which every request names by
+/// its id: neither of the two about it is asked of one.
 ///
 /// The account runs read-write exactly when `config.toml` says so and this is `None`.
-pub(crate) fn decide_writes_refusal(standing: Option<&WriteStanding>, granted_scopes: &str, live_drive: &str) -> Option<WritesRefusal> {
+pub(crate) fn decide_writes_refusal(standing: Option<&WriteStanding>, granted_scopes: &str, live_drive: &str, library_rule: Option<k1drive_cloud::LibraryReadOnly>) -> Option<WritesRefusal> {
     let Some(standing) = standing else { return Some(WritesRefusal::ConfigUnreadable) };
     if standing.mode == Mode::ReadOnly {
         return None;
     }
     let Some(recorded) = &standing.recorded_drive else { return Some(WritesRefusal::NoDriveRecorded) };
-    if !live_drive.is_empty() && *recorded != live_drive {
+    if !standing.is_library && !live_drive.is_empty() && *recorded != live_drive {
         return Some(WritesRefusal::DriveMismatch { live: live_drive.to_owned(), recorded: recorded.as_str().to_owned() });
     }
-    if !(crate::cloud_service::access_scopes(standing.service).grants_writes)(granted_scopes) {
+    if !(crate::cloud_service::access_scopes(standing.service, standing.is_library).grants_writes)(granted_scopes) {
         return Some(WritesRefusal::SignInToWrite);
     }
-    if live_drive.is_empty() {
+    if !standing.is_library && live_drive.is_empty() {
         return Some(WritesRefusal::DriveNotSeen);
     }
-    None
+    library_rule.filter(|_| standing.is_library).map(WritesRefusal::Library)
 }
 
 /// How long the account waits before it asks its folder again whether a request that

@@ -5,15 +5,21 @@
 //! Writes live in [`mod@write`] (folders, rename, move, delete) and [`upload`]
 //! (upload sessions); the daemon's steps towards OneDrive call them, and the scope stays `Files.Read` until an account is switched
 //! to read-write. A file's revisions, and the restore of one, are in [`revisions`]; what a write is
-//! guarded with (`If-Match`), in [`write_guard`].
+//! guarded with (`If-Match`), in [`write_guard`]; the settings of a SharePoint library that keep it from being
+//! written to, in [`library_rule`]. Which drive the requests name, the account's
+//! own or one named by its id, is the client's [`DriveAddress`]; the SharePoint sites and the
+//! libraries such a drive is found in are [`sharepoint`]'s.
 
 mod account;
 mod drive_address;
 mod error;
 pub mod item;
+mod library_rule;
 mod permissions;
 mod revisions;
 mod send;
+mod site_address;
+pub mod sharepoint;
 pub mod socket;
 mod upload;
 mod write;
@@ -34,10 +40,11 @@ use url::Url;
 pub use drive_address::DriveAddress;
 pub use error::{Detail, DriveError, Status};
 pub use item::{DriveItem, PackageFacet};
+pub use library_rule::{SharePointIds, WritingRights};
 pub use permissions::Permission;
 pub use revisions::FileRevision;
 pub use send::RetryPolicy;
-pub use upload::{FragmentOutcome, FRAGMENT_SIZE, FRAGMENT_UNIT};
+pub use upload::{ContentTime, FragmentOutcome, FRAGMENT_SIZE, FRAGMENT_UNIT};
 pub use write::{ItemChange, WriteError};
 pub(crate) use write_guard::if_match;
 
@@ -137,6 +144,9 @@ pub struct DriveClient {
     /// how each try of a request ended. One of its own until the account's is set
     /// ([`with_reachability`](Self::with_reachability)).
     reachability: Arc<Reachability>,
+    /// Which address needs a token of its SharePoint host
+    /// ([`site_address::find_site_to_authorise`]); a test's server has no such host.
+    find_site: fn(&Url) -> Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -211,10 +221,11 @@ struct QuotaBody {
 
 impl DriveClient {
     /// `base` is Graph's root, ending in `/` (`https://graph.microsoft.com/v1.0/`); `http` is
-    /// the service's client, whose connections it shares.
+    /// the service's client, whose connections it shares. Its requests name the account's own
+    /// drive.
     pub fn new(base: Url, tokens: Arc<dyn TokenSource>, http: &HttpClient) -> Self {
         let pool = TransferPool::new(k1drive_cloud::transfer_pool::DEFAULT_CEILING);
-        Self { http: http.clone(), base, address: DriveAddress::Own, tokens, retry: RetryPolicy::default(), pool, reachability: Reachability::new() }
+        Self { http: http.clone(), base, address: DriveAddress::Own, tokens, retry: RetryPolicy::default(), pool, reachability: Reachability::new(), find_site: site_address::find_site_to_authorise }
     }
 
     /// This client asks the drive `id`, another one the account's token reaches, on the same
@@ -347,7 +358,9 @@ impl DriveClient {
     }
 
     /// Where `/items/{id}/content` redirects to — for an item whose metadata
-    /// carried no download URL.
+    /// carried no download URL. Itself, where Graph answers with the file: from 2027-04-01 for
+    /// work and school accounts. That answer's body is let go, and [`download`](Self::download)
+    /// asks again for the bytes it wants.
     pub async fn content_url(&self, id: &str) -> Result<String, DriveError> {
         let url = self.item_url(id, Some("content"))?;
         let response = self.send(&url, Auth::Account, Throttle::Wait, Bound::Whole(API_TIMEOUT), |client| client.get(url.clone())).await?;
@@ -360,16 +373,18 @@ impl DriveClient {
                 .map(str::to_owned)
                 .ok_or_else(|| DriveError::Failed("a redirect without a Location".into()));
         }
+        if status.is_success() {
+            return Ok(url.into());
+        }
         match classify(status, "") {
             Kind::NotFound => Err(DriveError::NotFound),
             _ => Err(refused(format!("content returned {status}"), status, "")),
         }
     }
 
-    /// The bytes behind a pre-authenticated download URL, from `from` on — to
+    /// The bytes behind a download address Graph gave, from `from` on — to
     /// the end of the file, or up to `end` (the first byte not wanted: a piece
-    /// of a download in parts). The URL carries its own
-    /// authorisation; the account's token is never sent to it.
+    /// of a download in parts). Which token it gets, if any: `send`'s [`Auth::Link`].
     pub async fn download(&self, url: &str, from: u64, end: Option<u64>) -> Result<Download, DriveError> {
         let url = Url::parse(url)
             .map_err(|e| DriveError::Failed(format!("a download URL from Graph cannot be parsed: {e}").into()))?;
@@ -440,7 +455,7 @@ impl DriveClient {
     /// `408`, `429`, 5xx) is an `Err`, worth asking again later. Graph may
     /// redirect to the bytes on another host (a CDN, not Graph): followed by
     /// hand, on the `content` client — which never redirects on its own,
-    /// same as `content_url`/`download` — so the bearer token is never
+    /// same as `content_url`/`download` — so Graph's token is never
     /// sent past Graph itself.
     pub async fn thumbnail(&self, id: &str, size: &str) -> Result<Thumbnail, DriveError> {
         let mut url = self.item_url(id, Some("thumbnails"))?;

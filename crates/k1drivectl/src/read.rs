@@ -2,9 +2,9 @@
 
 use k1drive_dbus::accounts::{AccountProxy, FolderProxies};
 use k1drive_dbus::Refusal;
-use k1drive_text::CloudService;
+use k1drive_text::{CloudService, DriveKind};
 use k1drivectl::text::accounts::AccountRow;
-use k1drivectl::text::status::{AccountStatus, FolderStatus, LocalScan};
+use k1drivectl::text::status::{AccountStatus, FolderStatus, Library, LocalScan};
 use k1drivectl::text::transfers::{QueueTotals, TransferSummary};
 use zbus::OwnedObjectPath;
 
@@ -45,10 +45,18 @@ async fn decided<T>(read: impl std::future::Future<Output = zbus::Result<T>>) ->
     }
 }
 
-/// The service of `account`: OneDrive from a daemon that has no `Service`, or says one this
-/// build does not know.
-pub(crate) async fn service_of(account: &AccountProxy<'_>) -> zbus::Result<CloudService> {
-    Ok(said(account.service()).await.map(|word| CloudService::from_word(&word).unwrap_or_default())?)
+/// The drive of `account`, as texts name it: OneDrive from a daemon that has no `Service`, or says
+/// one this build does not know.
+pub(crate) async fn drive_of(account: &AccountProxy<'_>) -> zbus::Result<DriveKind> {
+    let service = said(account.service()).await.map(|word| CloudService::from_word(&word).unwrap_or_default())?;
+    Ok(DriveKind::of(service, library_of(account).await?.is_some()))
+}
+
+/// The SharePoint library that is the drive of `account` (`Account.Library`); `None` for a drive
+/// of the person's own.
+pub(crate) async fn library_of(account: &AccountProxy<'_>) -> zbus::Result<Option<Library>> {
+    let (name, site, address) = said(account.library()).await?;
+    Ok((!name.is_empty()).then_some(Library { name, site, address }))
 }
 
 /// How many changes an account that waits to switch to read-only has still to send
@@ -60,12 +68,19 @@ pub(crate) async fn read_only_wish(account: &AccountProxy<'_>) -> zbus::Result<O
     Ok(Some(said(account.unsent_before_read_only()).await?))
 }
 
+/// Why a SharePoint library that is to be read-write is read-only (`Account.LibraryReadOnly`);
+/// empty when it is not.
+pub(crate) async fn library_read_only(account: &AccountProxy<'_>) -> zbus::Result<String> {
+    said(account.library_read_only()).await
+}
+
 /// The account at `path`, as `status` shows it.
 pub(crate) async fn account_status(daemon: &Daemon, path: &OwnedObjectPath) -> zbus::Result<AccountStatus> {
     let account = daemon.account(path).await?;
     let FolderProxies { folder, transfers, .. } = daemon.sync(path).await?;
     Ok(AccountStatus {
-        service: service_of(&account).await?,
+        drive: drive_of(&account).await?,
+        library: library_of(&account).await?,
         label: served(account.label()).await?,
         state: served(account.state()).await?,
         mode: served(account.mode()).await?,
@@ -74,6 +89,7 @@ pub(crate) async fn account_status(daemon: &Daemon, path: &OwnedObjectPath) -> z
         quota: both(account.quota_used(), account.quota_total()).await?,
         last_error: said(account.last_error()).await?,
         read_only_wish: read_only_wish(&account).await?,
+        library_read_only: library_read_only(&account).await?,
         overall: decided(folder.overall()).await?,
         trouble: decided(folder.trouble()).await?.unwrap_or_default(),
         retry_after: decided(transfers.retry_after()).await?.unwrap_or_default(),
@@ -85,7 +101,7 @@ pub(crate) async fn account_status(daemon: &Daemon, path: &OwnedObjectPath) -> z
 pub(crate) async fn account_row(daemon: &Daemon, path: &OwnedObjectPath) -> zbus::Result<AccountRow> {
     let (account, sync) = (daemon.account(path).await?, daemon.sync(path).await?);
     Ok(AccountRow {
-        service: service_of(&account).await?,
+        drive: drive_of(&account).await?,
         id: account.id().await?,
         label: account.label().await?,
         email: account.email().await?,
@@ -112,7 +128,7 @@ pub(crate) async fn folder_status(daemon: &Daemon, path: &OwnedObjectPath) -> zb
         }),
     };
     Ok(FolderStatus {
-        service: service_of(&account).await?,
+        drive: drive_of(&account).await?,
         path: said(folder.path()).await?,
         state: served(folder.state()).await?,
         last_error: said(folder.last_error()).await?,

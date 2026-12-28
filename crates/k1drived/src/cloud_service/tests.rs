@@ -55,7 +55,7 @@ async fn two_drives_of_one_connection_share_its_pool_and_its_reachability() {
     let base = Url::parse(&format!("{}/", server.uri())).unwrap();
     let connection = connect(CloudService::OneDrive, &ServiceEndpoints::at(&base), Arc::new(StaticToken::new("T")), &HttpClient::direct());
     let _own = connection.open();
-    let other = connection.open_drive(DriveId::new("b!D1").unwrap()).expect("OneDrive opens a drive by its id");
+    let other = connection.open_drive(DriveId::new("b!D1").unwrap(), DriveKind::OneDrive).expect("OneDrive opens a drive by its id");
     let width = connection.pool().size();
     let clone = connection.clone();
 
@@ -71,7 +71,7 @@ async fn two_drives_of_one_connection_share_its_pool_and_its_reachability() {
     assert!(Arc::ptr_eq(connection.reachability(), clone.reachability()), "one reachability for the account");
 
     let google = crate::fake_google_drive::FakeGoogleDrive::start().await;
-    assert!(DriveConnection::new(google.client()).open_drive(DriveId::new("x").unwrap()).is_none());
+    assert!(DriveConnection::new(google.client()).open_drive(DriveId::new("x").unwrap(), DriveKind::OneDrive).is_none());
 }
 
 /// Each service's sign-in goes to its own addresses, with its tenant where it has one, and asks
@@ -87,8 +87,8 @@ fn each_service_signs_in_at_its_own_addresses_with_its_own_scopes() {
     assert_eq!((google.authorization.as_str(), google.token.as_str()), ("http://127.0.0.1:9/authorize", "http://127.0.0.1:9/token"));
     assert!(google.device_authorization.is_none());
 
-    assert_eq!(access_scopes(CloudService::OneDrive).read_write, k1drive_onedrive::sign_in::READ_WRITE_SCOPES);
-    assert_eq!(access_scopes(CloudService::GoogleDrive).read_only, k1drive_google_drive::sign_in::READ_ONLY_SCOPE);
-    assert_eq!(access_scopes(CloudService::GoogleDrive).read_write, k1drive_google_drive::sign_in::READ_WRITE_SCOPE);
+    assert_eq!(access_scopes(CloudService::OneDrive, false).read_write, k1drive_onedrive::sign_in::READ_WRITE_SCOPES);
+    assert_eq!(access_scopes(CloudService::GoogleDrive, false).read_only, k1drive_google_drive::sign_in::READ_ONLY_SCOPE);
+    assert_eq!(access_scopes(CloudService::GoogleDrive, false).read_write, k1drive_google_drive::sign_in::READ_WRITE_SCOPE);
     assert_eq!((redirect_host(CloudService::OneDrive), redirect_host(CloudService::GoogleDrive)), ("http://localhost", "http://127.0.0.1"));
 }

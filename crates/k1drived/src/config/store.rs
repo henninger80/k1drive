@@ -28,8 +28,8 @@ pub enum ConfigError {
     #[error("{0}")]
     InvalidLabel(String),
     /// [`ConfigStore::record_drive`] of a drive another account of the service has; its label.
-    #[error("this {} account is already connected as '{label}'", service.company())]
-    DriveTaken { label: String, service: crate::cloud_service::CloudService },
+    #[error("this {} is already connected as '{label}'", drive.told_apart_by())]
+    DriveTaken { label: String, drive: crate::cloud_service::DriveKind },
 }
 
 /// What `config.toml` says about one account's writes, from one reading of the file: the
@@ -43,6 +43,9 @@ pub struct WriteStanding {
     pub(crate) recorded_drive: Option<DriveId>,
     /// The account's service, whose scopes say whether a grant writes.
     pub(crate) service: crate::cloud_service::CloudService,
+    /// Whether the account's drive is a SharePoint library, which has scopes of its own and is
+    /// always asked by its id.
+    pub(crate) is_library: bool,
 }
 
 impl WriteStanding {
@@ -327,7 +330,7 @@ impl ConfigStore {
     pub fn write_standing(&self, id: &AccountId) -> Option<WriteStanding> {
         let config = self.current()?;
         let account = config.account(id)?;
-        Some(WriteStanding { mode: account.mode, recorded_drive: account.drive_id.clone(), service: account.service })
+        Some(WriteStanding { mode: account.mode, recorded_drive: account.drive_id.clone(), service: account.service, is_library: account.library.is_some() })
     }
 
     /// Records `drive` as the account's drive when it has none yet, and returns the
@@ -342,10 +345,22 @@ impl ConfigStore {
                 return Ok(recorded.clone());
             }
             if let Some(other) = config.find_account_with_drive(drive, Some(id)) {
-                return Err(ConfigError::DriveTaken { label: other.label.clone(), service: mine.service });
+                return Err(ConfigError::DriveTaken { label: other.label.clone(), drive: mine.drive_kind() });
             }
             config.account_mut(id).expect("found above").drive_id = Some(drive.clone());
             Ok(drive.clone())
+        })
+    }
+
+    /// Records `person` as who the account signs in as, in place of whoever was recorded; one
+    /// that is not known (empty) changes nothing.
+    pub fn record_person(&self, id: &AccountId, person: &str) -> Result<(), ConfigError> {
+        if person.is_empty() || self.account(id).is_some_and(|mine| mine.person == person) {
+            return Ok(());
+        }
+        self.update_account(id, |mine| {
+            mine.person = person.to_owned();
+            Ok(())
         })
     }
 }

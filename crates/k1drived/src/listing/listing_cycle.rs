@@ -17,7 +17,8 @@
 //! **One cycle:**
 //!
 //! 1. the account is checked against the folder's drive (`check_account`, which
-//!    [`decide_drive_check`] decides for);
+//!    [`decide_drive_check`] decides for), and a SharePoint library is asked
+//!    whether it takes changes (`read_library_rule`);
 //! 2. how to begin is decided ([`decide_listing_start`]) and said to the store
 //!    (`begin_full_listing`, `begin_delta_listing`, or the full listing found under way
 //!    with the next page's cursor it kept). One listing id names one enumeration of the
@@ -38,13 +39,24 @@
 //! folder shared with the account in the same turn: no check of the account (the account's cycle
 //! checks it); the folder's drive opened (`CloudDrives::open`); the person's access read when it is
 //! due (`SharedFolderStates::is_access_due`, `CloudDrive::read_access`; a read that fails leaves
-//! the access as it was); then steps 2 to 5 for its file system, its pages read with
+//! the access as it was), or of a SharePoint library, at each cycle of a read-write account, whether it
+//! takes changes (`CloudDrive::read_library_rule`), which has the person's rights and is kept in the
+//! rows; then steps 2 to 5 for its file system, its pages read with
 //! `CloudDrive::read_folder_changes` and its items read again in its drive. A refusal that says
 //! something of the folder (`shared_folder_states::decide_shared_folder_trouble`) is its trouble,
 //! and its listing is given up, so that nothing waits for one that may never end; a page the cloud
 //! gives of it clears the trouble. Neither is the account's trouble, and no `last_checked` is
 //! written. The account's cycle keeps the shortcuts its pages wrote, for the poller
 //! ([`take_shortcuts_written`](ListingCycle::take_shortcuts_written)).
+//!
+//! **A library that gives nothing.** Where the account's own drive is a SharePoint library, a refusal
+//! of it as a whole is [`CycleError::LibraryRefused`] and no trouble of the network, and holds all
+//! sending (`SendingHold::LibraryRefused`) until a page is given.
+//!
+//! **What a file system refuses as a whole is no refusal of its items.** A step may be refused before
+//! the listing hears why. Once a library's rule or a refused listing says that the whole takes nothing,
+//! what was refused `Forbidden` of its items is forgotten
+//! ([`forget_refusals_in`](ListingCycle::forget_refusals_in)): the hold speaks for them, and they go when it ends.
 //!
 //! A page the store refuses because its listing is not the one under way any more is
 //! dropped, and the cycle ends there with no fault ([`is_listing_given_up`]). A full
@@ -84,8 +96,11 @@
 // test: a_drive_another_account_has_recorded_is_not_listed_into_this_folder
 // test: the_first_cycle_records_the_accounts_drive_in_config_toml
 // test: a_shared_folders_cycle_lists_it_at_its_shortcut_and_reads_its_access
+// test: a_library_behind_a_shortcut_is_asked_whether_it_takes_changes_at_each_cycle
 // test: a_shared_folder_that_refuses_its_listing_is_its_own_trouble_and_its_listing_is_given_up
 // test: a_shared_folders_refused_cursor_asks_a_full_listing_of_the_others_in_its_drive
+// test: a_library_that_is_refused_says_so_and_holds_its_sending_until_it_gives_a_page
+// test: a_refused_drive_that_is_no_library_is_a_drive_that_is_not_reached
 // test: a_kept_page_the_account_is_forbidden_is_gone_on_from
 // test: the_accounts_cycle_keeps_the_shortcuts_its_pages_wrote
 // test: a_folder_of_the_account_stays_where_it_is_while_a_shared_folder_holds_a_shortcut_to_it
@@ -93,12 +108,13 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use k1drive_cloud::{ChangeFeedFrom, CloudDrive, CloudError, ItemAccess};
-use k1drive_tree::{ChangePageEnd, CloudChange, CloudFileSystem, CloudFileSystemId, CloudItemId, CloudItemReference, CloudItemState, ListedChangeOutcome, ListedPageOutcome, ListingId, ListingKind, ListingUnderWay, Store, TreeError};
+use k1drive_cloud::{ChangeFeedFrom, CloudDrive, CloudError, DriveKind, ItemAccess};
+use k1drive_tree::{ChangePageEnd, CloudChange, CloudFileSystem, CloudFileSystemId, CloudItemId, CloudItemReference, CloudItemState, ListedChangeOutcome, ListedPageOutcome, ListingId, ListingKind, ListingUnderWay, Reason, Store, TreeError};
 use tokio_util::sync::CancellationToken;
 
 use crate::cloud_drives::CloudDrives;
 use crate::listing::folder_placement::place_in_folder;
+use crate::sync_parts::sending_holds::SendingHolds;
 use crate::sync_parts::shared_folder_states::{decide_shared_folder_trouble, SharedFolderStates, SharedFolderTrouble};
 use crate::sync_parts::sync_plan_wake::{SyncPlanWake, WakeCause};
 use crate::status::report::Report;
@@ -192,7 +208,7 @@ fn list_shortcut_targets(file_system: CloudFileSystemId, changes: &[CloudChange]
         return Vec::new();
     }
     let target = |change: &CloudChange| match change {
-        CloudChange::Present(state) => state.shortcut_target.clone(),
+        CloudChange::Present(state) => state.shortcut_target.as_ref().map(|target| target.folder.clone()),
         CloudChange::Root(_) | CloudChange::Removed(_) => None,
     };
     changes.iter().enumerate().filter_map(|(index, change)| Some((index, target(change)?))).collect()
@@ -203,6 +219,15 @@ fn describe_cloud_error(error: CloudError) -> CycleError {
     match error {
         CloudError::SignedOut => CycleError::SignedOut,
         other => CycleError::Offline(other.to_string()),
+    }
+}
+
+/// The same of a refusal of the account's own drive as a whole, of the kind `drive`: a library's says
+/// what it is. A person's own drive is never refused to them, so of one it is trouble as any.
+fn describe_own_drive_error(error: CloudError, drive: DriveKind) -> CycleError {
+    match (&error, drive) {
+        (CloudError::Forbidden | CloudError::NotFound, DriveKind::SharePoint) => CycleError::LibraryRefused,
+        _ => describe_cloud_error(error),
     }
 }
 
@@ -255,6 +280,7 @@ pub(crate) struct ListingCycleReport {
 pub(crate) struct ListingCycle {
     drives: CloudDrives,
     shared_folder_states: Arc<SharedFolderStates>,
+    sending_holds: Arc<SendingHolds>,
     /// The targets of the shortcuts the account's pages wrote since the poller last took them.
     shortcuts_written: Mutex<HashSet<CloudItemReference>>,
     store: Store,
@@ -275,6 +301,7 @@ pub(crate) struct ListingCycle {
 pub(crate) struct ListingCycleSetup {
     pub(crate) drives: CloudDrives,
     pub(crate) shared_folder_states: Arc<SharedFolderStates>,
+    pub(crate) sending_holds: Arc<SendingHolds>,
     pub(crate) store: Store,
     pub(crate) sync_plan_wake: Arc<SyncPlanWake>,
     pub(crate) state: SyncStateHandle,
@@ -288,8 +315,8 @@ impl ListingCycle {
     /// Made by the folder's start (`sync_tasks::start_order::start_sync_tasks`) and
     /// given to its poller (`listing_poller::ListingPoller::start`).
     pub fn new(setup: ListingCycleSetup) -> Arc<Self> {
-        let ListingCycleSetup { drives, shared_folder_states, store, sync_plan_wake, state, drive_record, neighbours, report, after_listing } = setup;
-        Arc::new(ListingCycle { drives, shared_folder_states, shortcuts_written: Mutex::default(), store, sync_plan_wake, state, drive_record, neighbours, report, after_listing, turn: tokio::sync::Mutex::new(()) })
+        let ListingCycleSetup { drives, shared_folder_states, sending_holds, store, sync_plan_wake, state, drive_record, neighbours, report, after_listing } = setup;
+        Arc::new(ListingCycle { drives, shared_folder_states, sending_holds, shortcuts_written: Mutex::default(), store, sync_plan_wake, state, drive_record, neighbours, report, after_listing, turn: tokio::sync::Mutex::new(()) })
     }
 
     /// The account's drive, for the live task the poller starts beside the cycle.
@@ -351,6 +378,10 @@ impl ListingCycle {
     /// its listing was given up ends the cycle with what it did until then, and no fault.
     pub(crate) async fn run(&self, cancel: &CancellationToken) -> Result<ListingCycleReport, CycleError> {
         let result = self.run_in_turn(cancel).await;
+        if result == Err(CycleError::LibraryRefused) {
+            self.sending_holds.set_library_refused(true);
+            self.forget_refusals_in(CloudFileSystemId::OWN).await?;
+        }
         self.state.update(|state| match &result {
             Ok(_) => state.cycle.sync_trouble = None,
             Err(CycleError::Cancelled) => {}
@@ -364,21 +395,25 @@ impl ListingCycle {
     async fn run_in_turn(&self, cancel: &CancellationToken) -> Result<ListingCycleReport, CycleError> {
         let _turn = cancellable(cancel, self.turn.lock()).await?;
         self.check_account(cancel).await?;
+        self.read_library_rule(cancel).await?;
         let source = ListingSource { file_system: CloudFileSystemId::OWN, drive: Arc::clone(self.drives.own()), folder: None };
         self.list(&source, cancel).await
     }
 
     /// One cycle of the listing of `shared`, a folder shared with the account: its drive opened,
-    /// its access read when due, then its changes. Called by `ListingPoller` when its listing is
+    /// its access or a library's rule read when due, then its changes. Called by `ListingPoller` when its listing is
     /// due. What it met of the folder is the folder's state (`SharedFolderStates::set_trouble`):
     /// cleared by a page the cloud gives of it, set by a refusal that says it, left by any other
     /// failure.
     pub(crate) async fn run_shared_folder(&self, shared: &CloudFileSystem, cancel: &CancellationToken) -> Result<ListingCycleReport, CycleError> {
         let _turn = cancellable(cancel, self.turn.lock()).await?;
-        let Some(drive) = self.drives.open(&shared.folder.drive_id) else {
+        let Some(drive) = self.drives.open(&shared.folder.drive_id, shared.drive_kind) else {
             return Err(CycleError::Apply("the service reaches no drive of a folder shared with the account".into()));
         };
-        self.read_access_when_due(shared, drive.as_ref(), cancel).await?;
+        match shared.drive_kind {
+            Some(DriveKind::SharePoint) => self.read_library_rule_of(shared, drive.as_ref(), cancel).await?,
+            _ => self.read_access_when_due(shared, drive.as_ref(), cancel).await?,
+        }
         let source = ListingSource { file_system: shared.id, drive, folder: Some(shared.folder.item_id.clone()) };
         self.list(&source, cancel).await
     }
@@ -393,6 +428,26 @@ impl ListingCycle {
         match cancellable(cancel, drive.read_access(&shared.folder.item_id)).await? {
             Ok(access) => self.shared_folder_states.set_access(shared.id, access),
             Err(error) => tracing::info!("the access to the shared folder {} could not be read: {error}", shared.id),
+        }
+        Ok(())
+    }
+
+    /// Whether `shared`, a library or a folder in one, takes changes, asked in its `drive` while the
+    /// account is read-write: kept in its state, and an answer other than the rows' in the rows. As
+    /// of a library by itself, nothing is sent into it before its first listing ends, so not before
+    /// it was asked; an answer that does not come fails no cycle.
+    async fn read_library_rule_of(&self, shared: &CloudFileSystem, drive: &dyn CloudDrive, cancel: &CancellationToken) -> Result<(), CycleError> {
+        if !self.shared_folder_states.wants_library_rule(shared.id) {
+            return Ok(());
+        }
+        let read = cancellable(cancel, drive.read_library_rule(Some(&shared.folder.item_id))).await?;
+        self.shared_folder_states.take_library_rule(shared.id, &read);
+        if matches!(read, Ok(Some(_))) {
+            self.forget_refusals_in(shared.id).await?;
+        }
+        if let Some(rule) = read.ok().filter(|rule| *rule != shared.library_rule) {
+            let id = shared.id;
+            self.store.call(move |store| store.item_store().set_library_rule(id, rule)).await?;
         }
         Ok(())
     }
@@ -424,12 +479,16 @@ impl ListingCycle {
                         if let Some(trouble) = decide_shared_folder_trouble(&error).filter(|_| !source.is_own()) {
                             self.give_up_shared_folder(source.file_system, trouble).await?;
                         }
-                        return Err(describe_cloud_error(error));
+                        return Err(match source.is_own() {
+                            true => describe_own_drive_error(error, self.state.get().drive),
+                            false => describe_cloud_error(error),
+                        });
                     }
                 },
             };
-            if !source.is_own() {
-                self.shared_folder_states.set_trouble(source.file_system, None);
+            match source.is_own() {
+                true => self.sending_holds.set_library_refused(false),
+                false => self.shared_folder_states.set_trouble(source.file_system, None),
             }
             let (change_count, end) = (page.changes.len(), page.end.clone());
             match self.write_page(source, listing.id, page, cancel).await? {
@@ -460,8 +519,18 @@ impl ListingCycle {
     /// What the plan held back for that listing waits no more: it is woken.
     async fn give_up_shared_folder(&self, shared: CloudFileSystemId, trouble: SharedFolderTrouble) -> Result<(), CycleError> {
         self.shared_folder_states.set_trouble(shared, Some(trouble));
+        self.forget_refusals_in(shared).await?;
         self.store.call(move |store| store.item_store().give_up_listing(shared)).await?;
         self.sync_plan_wake.wake(WakeCause::ListingGivenUp);
+        Ok(())
+    }
+
+    /// `file_system` takes nothing as a whole: what the cloud refused `Forbidden` of its items is
+    /// forgotten, and the plan woken, whose last answer of them was the refusal.
+    async fn forget_refusals_in(&self, file_system: CloudFileSystemId) -> Result<(), CycleError> {
+        if self.store.call(move |store| store.step_memory().forget_refusals_in(file_system, &Reason::Forbidden)).await? > 0 {
+            self.sync_plan_wake.wake(WakeCause::SendingHoldChanged);
+        }
         Ok(())
     }
 
@@ -474,7 +543,7 @@ impl ListingCycle {
     /// drive on the folder's own directory (`folder::root::mark_drive`) is not written here: the
     /// cycle does not know the folder's path.
     async fn check_account(&self, cancel: &CancellationToken) -> Result<(), CycleError> {
-        let id = cancellable(cancel, self.drives.own().read_drive_id()).await?.map_err(describe_cloud_error)?.as_str().to_owned();
+        let id = cancellable(cancel, self.drives.own().read_drive_id()).await?.map_err(|error| describe_own_drive_error(error, self.state.get().drive))?.as_str().to_owned();
         let stored = self.store.call(|store| store.drive_id()).await?;
         let kept = self.drive_record.as_ref().and_then(|record| record.recorded.clone());
         let taken_by = self.drive_record.as_ref().and_then(|record| {
@@ -486,7 +555,7 @@ impl ListingCycle {
             DriveCheck::OtherAccount { listed_drive } => {
                 // The account learns which drive its token reaches now.
                 if let Some(neighbours) = &self.neighbours {
-                    (neighbours.drive_seen)(&id);
+                    neighbours.folder_drive.drive_seen(&id);
                 }
                 return Err(CycleError::OtherAccount(listed_drive));
             }
@@ -507,6 +576,19 @@ impl ListingCycle {
                     Err(error) => tracing::warn!("the task recording the account's drive failed: {error}"),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// What the owner of a SharePoint library makes of a change, asked before the listing and told to the account:
+    /// nothing is sent before the first listing of a run ends, so not before it was asked. One request a
+    /// cycle, of a library alone, a read-only one too: whether two-way sync could be turned on. An answer that does not come fails no cycle.
+    async fn read_library_rule(&self, cancel: &CancellationToken) -> Result<(), CycleError> {
+        let Some(neighbours) = self.neighbours.as_ref().filter(|neighbours| neighbours.folder_drive.wants_library_rule()) else { return Ok(()) };
+        let read = cancellable(cancel, self.drives.own().read_library_rule(None)).await?;
+        neighbours.folder_drive.library_rule_read(&read);
+        if matches!(read, Ok(Some(_))) {
+            self.forget_refusals_in(CloudFileSystemId::OWN).await?;
         }
         Ok(())
     }
@@ -677,12 +759,9 @@ pub(crate) struct DriveRecord {
 /// What a cycle asks of, or tells, the rest of the daemon.
 #[derive(Clone)]
 pub(crate) struct Neighbours {
-    /// The drive the account's token reaches, when a cycle finds it is not
-    /// the folder's: the account records it and works its
-    /// mode out again, so that a read-write account turns read-only.
-    pub(crate) drive_seen: DriveSeen,
+    /// The folder's drive: told the drive the account's token reaches when a cycle finds it is not
+    /// the folder's, and a library's rule as each cycle read it. The account works its
+    /// mode out again by either, so that a read-write account turns read-only.
+    pub(crate) folder_drive: Arc<dyn crate::account::folder_drive::FolderDrive>,
 }
-
-/// Told the drive an account's token reaches.
-pub(crate) type DriveSeen = Arc<dyn Fn(&str) + Send + Sync>;
 

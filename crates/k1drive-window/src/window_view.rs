@@ -34,6 +34,17 @@ pub const TYPED_ANOTHER_FOLDER: &str = "typedAnotherFolder";
 /// to choose instead, and what is wrong with this one; for Use Another Folder, the second.
 pub const REFUSED_FOLDER: &str = "refusedFolder";
 pub const REFUSED_ANOTHER_FOLDER: &str = "refusedAnotherFolder";
+/// The dialog that asks who a SharePoint library is added with, and how it syncs.
+pub const LIBRARY_ACCOUNT: &str = "libraryAccount";
+/// The dialog that asks which account a OneDrive is added with, and how it syncs: where someone signed
+/// in has none here.
+pub const ONEDRIVE_ACCOUNT: &str = "onedriveAccount";
+/// The question before Sign Out where other drives sign out too.
+pub const SIGN_OUT: &str = "signOut";
+/// The dialog that asks for the app registration of the user's own a library is added with.
+pub const LIBRARY_APPLICATION: &str = "libraryApplication";
+/// Add Library: the SharePoint library to add, and its folder.
+pub const ADD_LIBRARY: &str = "addLibrary";
 
 /// What there is to show: the service, an account chosen, a folder of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +66,7 @@ impl Presence {
 }
 
 /// Whether the page `name` has something to show: with no account, adding one; with no
-/// service, Status; with no folder, Status and Account Settings.
+/// service, Status; with no folder, Status and Drive Settings.
 pub fn shows(name: &str, presence: Presence) -> bool {
     match name {
         SIGN_IN => presence.has_service,
@@ -96,7 +107,7 @@ pub fn unpin_question(record: &AccountRecord) -> String {
 /// goes once nothing waits.
 fn unsent_first(record: &AccountRecord, question: String) -> String {
     let unsent = record.unsent.get(&UnsentPurpose::Prompt).copied().unwrap_or(0);
-    match waiting_to_be_sent(unsent, record.account.service.name(), "If you go on") {
+    match waiting_to_be_sent(unsent, record.drive_kind().name(), "If you go on") {
         Some(first) => format!("{first}\n\n{question}"),
         None => question,
     }
@@ -116,14 +127,21 @@ pub fn waiting_to_be_sent(unsent: u64, cloud: &str, going_on: &str) -> Option<St
 
 /// The card over the window while a sign-in the window asked for waits in the browser: its
 /// title, and what it waits for, with what Cancel leaves. The company in what the sign-in asks,
-/// the service in the rest.
+/// the drive in the rest.
 pub fn browser_wait_text(wait: &BrowserWait) -> (String, String) {
-    let company = wait.service.company();
-    let cloud = wait.service.name();
+    let company = wait.drive.company();
+    let cloud = wait.drive.name();
     let (title, text) = match wait.kind {
         BrowserSignIn::Adding => {
             ("Sign In in Your Browser", format!("K1Drive waits until you sign in to {company} in your browser. Cancel adds no account."))
         }
+        BrowserSignIn::Library => (
+            "Sign In in Your Browser",
+            format!(
+                "K1Drive waits until you sign in to {company} in your browser and allow it to open your organization's SharePoint \
+                 libraries. Cancel adds no library."
+            ),
+        ),
         BrowserSignIn::Again => (
             "Sign In in Your Browser",
             format!("K1Drive waits until you sign in to {company} again in your browser. Cancel leaves the account signed out."),
@@ -146,13 +164,24 @@ pub fn browser_wait_text(wait: &BrowserWait) -> (String, String) {
                 .to_owned(),
         ),
     };
-    let text = if wait.own_registration { format!("{text} {}", own_registration_hint(wait.service)) } else { text };
+    let text = if wait.own_registration { format!("{text} {}", own_registration_hint(wait.drive.service())) } else { text };
     (title.to_owned(), text)
+}
+
+/// Sign Out's question where the other drives of the sign-in, `others`, stop with `record`'s.
+fn sign_out_question(record: &AccountRecord, others: &[&AccountRecord]) -> String {
+    let drives: Vec<String> = std::iter::once(&record).chain(others).map(|drive| drive.title()).collect();
+    let who = if record.account.email.is_empty() { String::new() } else { format!(" of {}", record.account.email) };
+    format!(
+        "K1Drive signs out{who}, and these drives stop syncing until you sign in again:\n\n{}\n\nTheir folders stay with the files already \
+         downloaded.",
+        drives.join("\n")
+    )
 }
 
 /// What the dialog `kind`, asked about `record`, says of it; empty for a dialog whose words are
 /// all its own. The service's log is `journal`, empty until it is read.
-pub fn dialog_text(kind: &str, record: Option<&AccountRecord>, journal: &str) -> String {
+pub fn dialog_text(kind: &str, list: &AccountList, record: Option<&AccountRecord>, journal: &str) -> String {
     match (kind, record) {
         ("serviceLog", _) => journal.to_owned(),
         ("unpinAll", Some(record)) => unpin_question(record),
@@ -161,28 +190,32 @@ pub fn dialog_text(kind: &str, record: Option<&AccountRecord>, journal: &str) ->
                 String::new()
             } else {
                 format!(
-                    "You choose an empty folder, and your {} moves there: files download again when you open them. K1Drive \
+                    "You choose an empty folder, and {} moves there: files download again when you open them. K1Drive \
                      stops syncing {} and leaves the files downloaded so far, and your own, there as local files. Until you choose \
                      a folder, nothing changes.",
-                    record.account.service.name(),
+                    record.drive_kind().itself(),
                     record.folder.path
                 )
             };
             unsent_first(record, question)
         }
         ("disconnect", Some(record)) => {
-            let cloud = record.account.service.name();
-            let question = if record.folder.path.is_empty() {
-                format!("K1Drive signs out of this account and forgets it on this device. Nothing in {cloud} is deleted.")
+            let cloud = record.drive_kind().name();
+            let mut question = if record.folder.path.is_empty() {
+                format!("K1Drive forgets this drive on this device. Nothing in {cloud} is deleted.")
             } else {
                 format!(
-                    "K1Drive stops syncing {} and signs out of the account. The files downloaded so far, and your own, stay there as \
+                    "K1Drive stops syncing {} and forgets the drive. The files downloaded so far, and your own, stay there as \
                      local files; the rest are only in {cloud}. Nothing in {cloud} is deleted.",
                     record.folder.path
                 )
             };
+            if list.neighbours(record).next().is_some() {
+                question.push_str(" Your other drives with the same sign-in stay connected.");
+            }
             unsent_first(record, question)
         }
+        (SIGN_OUT, Some(record)) => sign_out_question(record, &list.signed_out_with(record).collect::<Vec<_>>()),
         _ => String::new(),
     }
 }

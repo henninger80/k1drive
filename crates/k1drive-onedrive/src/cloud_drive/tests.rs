@@ -12,10 +12,13 @@ use super::*;
 use crate::drive::RetryPolicy;
 
 fn drive(server: &MockServer) -> OneDrive {
+    OneDrive::new(client(server))
+}
+
+fn client(server: &MockServer) -> DriveClient {
     let base = Url::parse(&format!("{}/", server.uri())).unwrap();
-    let client = DriveClient::new(base, Arc::new(StaticToken::new("T")), &HttpClient::direct())
-        .with_retry(RetryPolicy { attempts: 3, default_wait: Duration::from_millis(10), max_wait: Duration::from_millis(50) });
-    OneDrive::new(client)
+    DriveClient::new(base, Arc::new(StaticToken::new("T")), &HttpClient::direct())
+        .with_retry(RetryPolicy { attempts: 3, default_wait: Duration::from_millis(10), max_wait: Duration::from_millis(50) })
 }
 
 /// A drive by its id, `b!D1`, on the same server.
@@ -70,11 +73,11 @@ async fn the_drive_and_who_signed_in_are_read_from_graph() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "driveType": "personal" })))
         .mount(&server).await;
     Mock::given(method("GET")).and(path("/me")).and(header("authorization", "Bearer T"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "displayName": "Ann", "mail": "", "userPrincipalName": "ann@example.com" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "P1", "displayName": "Ann", "mail": "", "userPrincipalName": "ann@example.com" })))
         .mount(&server).await;
     let drive = drive(&server);
     assert_eq!(drive.read_drive_id().await.unwrap().as_str(), "abc1", "a personal drive's id in one letter case");
-    assert_eq!(drive.read_identity().await.unwrap(), CloudIdentity { display_name: "Ann".into(), address: "ann@example.com".into(), kind: Some(AccountKind::Personal) });
+    assert_eq!(drive.read_identity().await.unwrap(), CloudIdentity { person: "P1".into(), display_name: "Ann".into(), address: "ann@example.com".into(), kind: Some(AccountKind::Personal) });
     assert_eq!(drive.read_quota().await.unwrap(), Quota { total: 10, used: 4, remaining: Some(6), state: QuotaState::Nearing, in_recycle_bin: Some(1), in_other_services: None });
 }
 
@@ -186,7 +189,7 @@ async fn the_address_kept_for_a_file_is_forgotten_once_a_new_content_of_it_is_se
     assert!(!is_kept(), "a content sent whole");
 
     drive.read_content_range(&id("F"), range).await.unwrap();
-    let session = UploadSession { address: format!("{}/up/s1", server.uri()), expires_at: None, size };
+    let session = UploadSession { address: format!("{}/up/s1", server.uri()), expires_at: None, size, mtime: 0 };
     let content: Arc<dyn k1drive_cloud::UploadContent> = Arc::new(bytes::Bytes::from(vec![7; size as usize]));
     drive.send_upload_part(&target, &session, &UploadPart::new(Arc::clone(&content), 0, unit).unwrap()).await.unwrap();
     assert!(is_kept(), "the content is the old one until the last part");
@@ -252,6 +255,48 @@ async fn an_upload_goes_by_parts_and_says_where_the_session_stands() {
     assert_eq!(drive.read_upload_progress(&opened).await.unwrap(), UploadPartAnswer::More(UploadProgress { next_offset: unit, expires_at: None }));
     let UploadPartAnswer::Done(state) = drive.send_upload_part(&target, &opened, &UploadPart::new(content, unit, 1).unwrap()).await.unwrap() else { panic!("not done") };
     assert_eq!(state.item.item_id, id("A"));
+}
+
+/// As a library whose site has no limit of its own answered (2026-12-18): "0 left" is not full.
+#[tokio::test]
+async fn a_library_with_no_total_has_no_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/drives/L1")).and(query_param("$select", "quota"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "quota": { "total": 0, "used": 1622355, "remaining": 0, "state": "normal" } })))
+        .up_to_n_times(1).mount(&server).await;
+    Mock::given(method("GET")).and(path("/drives/L1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "quota": { "total": 10, "used": 10, "remaining": 0, "state": "exceeded" } }))).mount(&server).await;
+    let drive = OneDrive::library(client(&server).with_drive(DriveId::new("L1").unwrap()));
+    assert_eq!(drive.read_quota().await.unwrap(), Quota { total: 0, used: 1_622_355, remaining: None, state: QuotaState::Unlimited, in_recycle_bin: None, in_other_services: None });
+    assert_eq!(drive.read_quota().await.unwrap(), Quota { total: 10, used: 10, remaining: Some(0), state: QuotaState::Exceeded, in_recycle_bin: None, in_other_services: None }, "one with a limit can be full");
+}
+
+/// A session that carries the time cannot replace an Office file in a library (#70).
+#[tokio::test]
+async fn a_library_is_told_the_time_of_a_content_after_its_last_part() {
+    let server = MockServer::start().await;
+    let session = format!("{}/up/s1", server.uri());
+    Mock::given(method("POST")).and(path("/drives/L1/items/A/createUploadSession")).and(header("if-match", "c0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "uploadUrl": session }))).mount(&server).await;
+    Mock::given(method("PUT")).and(path("/up/s1")).respond_with(ResponseTemplate::new(200).set_body_json(file("A", "e1", "c1"))).mount(&server).await;
+    Mock::given(method("PATCH")).and(path("/drives/L1/items/A")).and(header("if-match", "e1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(file("A", "e2", "c1"))).up_to_n_times(1).mount(&server).await;
+    Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(503)).mount(&server).await;
+    let drive = OneDrive::library(client(&server).with_drive(DriveId::new("L1").unwrap()));
+    assert_eq!(drive.capabilities().stored_content, StoredContent::MayBeRewritten);
+    let target = UploadTarget::Existing { item: id("A"), precondition: precondition("e0", "c0", "c0") };
+    for tag in ["e2", "e1"] {
+        let opened = drive.open_upload(&target, 3, 1_714_557_600).await.unwrap();
+        let content: Arc<dyn k1drive_cloud::UploadContent> = Arc::new(bytes::Bytes::from_static(b"abc"));
+        let UploadPartAnswer::Done(state) = drive.send_upload_part(&target, &opened, &UploadPart::new(content, 0, 3).unwrap()).await.unwrap() else { panic!("not done") };
+        assert_eq!(state.item_tag, Some(ItemTag::new(tag)), "as it is after its time was told, or as it went up when that failed");
+    }
+    let bodies = |method: &'static str| {
+        let requests = server.received_requests();
+        async move { requests.await.unwrap().iter().filter(|request| request.method.as_str() == method).map(|request| request.body_json::<Value>().unwrap()).collect::<Vec<_>>() }
+    };
+    assert_eq!(bodies("POST").await[0], json!({ "item": { "@microsoft.graph.conflictBehavior": "replace" } }));
+    assert_eq!(bodies("PATCH").await[0], json!({ "fileSystemInfo": { "lastModifiedDateTime": "2024-05-01T10:00:00Z" } }));
 }
 
 #[tokio::test]
@@ -396,7 +441,7 @@ async fn the_kind_of_account_is_its_own_drives_type() {
                 .mount(&server).await;
         }
         let identity = other_drive(&server).read_identity().await.unwrap();
-        assert_eq!(identity, CloudIdentity { display_name: "Ann".into(), address: "ann@contoso.com".into(), kind }, "{answer:?}");
+        assert_eq!(identity, CloudIdentity { person: String::new(), display_name: "Ann".into(), address: "ann@contoso.com".into(), kind }, "{answer:?}");
     }
 }
 
@@ -506,4 +551,37 @@ async fn an_items_access_is_what_the_permissions_naming_the_person_allow() {
     drive.read_access(&id("W")).await.unwrap();
     drive.read_access(&id("R")).await.unwrap();
     assert_eq!(count(&server, "GET", "/me").await, 4, "once per drive: three drives, then one asked twice");
+}
+
+/// A person who reaches a library may have no OneDrive: it is not asked for.
+#[tokio::test]
+async fn a_librarys_person_is_read_without_a_drive_of_their_own() {
+    let server = MockServer::start().await;
+    let me = json!({"id": "P1", "displayName": "Ann", "mail": "ann@contoso.com"});
+    Mock::given(method("GET")).and(path("/me")).respond_with(ResponseTemplate::new(200).set_body_json(me)).mount(&server).await;
+    let identity = OneDrive::library(client(&server).with_drive(DriveId::new("L1").unwrap())).read_identity().await.unwrap();
+    assert_eq!((identity.person.as_str(), identity.kind), ("P1", Some(AccountKind::Organization)));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// The site and list are asked for once; an answer that says nothing of the settings has them asked for again, for the
+/// site's address may be another by now. A person's own drive is asked nothing.
+#[tokio::test]
+async fn a_librarys_list_is_asked_for_once_and_again_after_a_refusal() {
+    let server = MockServer::start().await;
+    let ids = json!({"sharePointIds": {"listId": "4F", "siteUrl": format!("{}/sites/Marketing", server.uri())}});
+    Mock::given(method("GET")).and(path("/drives/L1")).respond_with(ResponseTemplate::new(200).set_body_json(ids)).mount(&server).await;
+    let settings = json!({"ForceCheckout": false, "EnableModeration": true, "EnableMinorVersions": false, "DraftVersionVisibility": 0, "EffectiveBasePermissions": {"High": "66224", "Low": "1010539519"}});
+    for (answer, times) in [(ResponseTemplate::new(200).set_body_json(&settings), 2), (ResponseTemplate::new(403), 1), (ResponseTemplate::new(200).set_body_json(&settings), 1)] {
+        Mock::given(method("GET")).and(path("/sites/Marketing/_api/web/lists(guid'4F')")).respond_with(answer).up_to_n_times(times).mount(&server).await;
+    }
+    let drive = OneDrive::library(client(&server).with_drive(DriveId::new("L1").unwrap()));
+    let approval = Ok(Some(LibraryReadOnly::Approval));
+    assert_eq!([drive.read_library_rule(None).await, drive.read_library_rule(None).await], [approval.clone(), approval.clone()]);
+    assert!(matches!(drive.read_library_rule(None).await, Err(LibraryRuleUnread::NotSaid(_))));
+    assert_eq!(drive.read_library_rule(None).await, approval);
+    let asked: Vec<bool> = server.received_requests().await.unwrap().iter().map(|request| request.url.path() == "/drives/L1").collect();
+    assert_eq!(asked, [true, false, false, false, true, false], "the list alone, where it is known");
+    assert_eq!(OneDrive::new(client(&server)).read_library_rule(None).await, Ok(None));
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
 }

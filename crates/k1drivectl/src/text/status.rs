@@ -3,7 +3,7 @@
 
 use k1drive_dbus::overall::{Overall, Reason};
 use k1drive_dbus::rows::RemovalsToConfirm;
-use k1drive_text::CloudService;
+use k1drive_text::{library_rules, CloudService, DriveKind, LibraryReadOnly};
 
 use super::formats::{checked_text, human_bytes, local_time, seconds_text};
 use super::transfers::waiting_download_text;
@@ -39,12 +39,23 @@ pub fn account_block(label: &str, block: &str) -> String {
     format!("\n{label}\n{}", super::formats::indented(block))
 }
 
+/// The SharePoint library that is an account's drive (`Account.Library`): its name, its site's,
+/// and the address of its page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Library {
+    pub name: String,
+    pub site: String,
+    pub address: String,
+}
+
 /// One account as `Account`'s properties say it: what `status` shows. A value is `None`
 /// when the daemon has no such property (an older build, not restarted): its line is left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountStatus {
-    /// The account's service (`Account.Service`).
-    pub service: CloudService,
+    /// The account's drive (`Account.Service`, `Account.Library`).
+    pub drive: DriveKind,
+    /// `None` for a drive of the person's own.
+    pub library: Option<Library>,
     pub label: Option<String>,
     /// `signed-out`, `signing-in` or `signed-in`.
     pub state: Option<String>,
@@ -57,6 +68,9 @@ pub struct AccountStatus {
     /// `Account.ReadOnlyWanted` with `Account.UnsentBeforeReadOnly`: how many changes an
     /// account that waits to switch to read-only has still to send; `None` with no such wish.
     pub read_only_wish: Option<u64>,
+    /// `Account.LibraryReadOnly`: why a SharePoint library that is to be read-write is read-only,
+    /// or empty.
+    pub library_read_only: String,
     /// `Folder.Overall` of the account's folder: the state the account is in as a whole,
     /// and the reason.
     pub overall: Option<Overall>,
@@ -70,15 +84,15 @@ pub struct AccountStatus {
 }
 
 /// The lines of an account's own app registration, in `status` and `account app-registration`:
-/// its client ID and, for an account of `service` that has one, its tenant (`Account.ClientId`,
+/// its client ID and, for an account of `drive` that has one, its tenant (`Account.ClientId`,
 /// `Account.Tenant`); nothing for an account on K1Drive's, `client_id` empty. A Google Drive
 /// account has no tenant: its line is left out.
-pub fn registration_lines(client_id: &str, tenant: &str, service: CloudService) -> String {
+pub fn registration_lines(client_id: &str, tenant: &str, drive: DriveKind) -> String {
     if client_id.is_empty() {
         return String::new();
     }
     let client_id_line = format!("{:<12}{client_id} (your own app registration)\n", "Client ID:");
-    if service == CloudService::GoogleDrive {
+    if drive == DriveKind::GoogleDrive {
         return client_id_line;
     }
     let tenant = if tenant.is_empty() { "common (any organization and personal accounts)" } else { tenant };
@@ -87,13 +101,13 @@ pub fn registration_lines(client_id: &str, tenant: &str, service: CloudService) 
 
 /// `account app-registration` with no option: the account's own registration as `status`
 /// says it, under the account's label when there are several (`tag`); for an account on
-/// K1Drive's, that. `service` is the account's.
-pub fn registration_shown_text(tag: &str, client_id: &str, tenant: &str, service: CloudService) -> String {
+/// K1Drive's, that. `drive` is the account's.
+pub fn registration_shown_text(tag: &str, client_id: &str, tenant: &str, drive: DriveKind) -> String {
     if client_id.is_empty() {
         return format!("{tag}K1Drive's own app registration\n");
     }
     let heading = if tag.is_empty() { String::new() } else { format!("{}\n", tag.trim_end()) };
-    format!("{heading}{}", registration_lines(client_id, tenant, service))
+    format!("{heading}{}", registration_lines(client_id, tenant, drive))
 }
 
 /// `account consent` that asked for no sign-in, by `Account.AllFilesConsent` read after it:
@@ -120,11 +134,11 @@ pub const REGISTRATION_CHANGED: &str = "Signed in with the new app registration.
 /// the cloud out of reach. Under any other reason the trouble is not on this line: `sync status`
 /// has it in `Last error:`. Nothing here decides a state: a reason this build does not know is
 /// printed as the daemon spelled it. `retry_after` is `Transfers.RetryAfter`, the seconds left
-/// of the wait the cloud asked for, said under the reason `throttled`; `service` is the
+/// of the wait the cloud asked for, said under the reason `throttled`; `drive` is the
 /// account's, which the words name.
-pub fn overall_text(overall: &Overall, trouble: &str, retry_after: u32, service: CloudService) -> String {
+pub fn overall_text(overall: &Overall, trouble: &str, retry_after: u32, drive: DriveKind) -> String {
     let state = overall.state.as_str();
-    let name = service.name();
+    let name = drive.name();
     // The trouble's sentence, or what stands for it when the daemon sent none.
     let said = |otherwise: &str| if trouble.is_empty() { otherwise.to_owned() } else { trouble.to_owned() };
     let words = match Reason::parse(&overall.reason) {
@@ -163,21 +177,28 @@ pub fn status_text(status: &AccountStatus, alone: bool) -> String {
     if let (true, Some(label)) = (alone, &status.label) {
         line("Label:", label);
     }
-    line("Service:", status.service.name());
+    line("Service:", status.drive.name());
+    if let Some(Library { name, site, address }) = &status.library {
+        line("Library:", &format!("{name}, of the site {site}"));
+        line("Address:", address);
+    }
     if let Some(state) = &status.state {
         line("State:", state);
     }
     if let Some(overall) = &status.overall {
-        line("Overall:", &overall_text(overall, &status.trouble, status.retry_after, status.service));
+        line("Overall:", &overall_text(overall, &status.trouble, status.retry_after, status.drive));
     }
     if let Some((client_id, tenant)) = &status.registration {
-        out.push_str(&registration_lines(client_id, tenant, status.service));
+        out.push_str(&registration_lines(client_id, tenant, status.drive));
     }
     let mut line = |label: &str, value: &str| out.push_str(&format!("{label:<12}{value}\n"));
     if let Some(mode) = &status.mode {
         match status.read_only_wish {
             Some(unsent) => line("Mode:", &format!("{mode}, {}", switching_text(unsent))),
-            None => line("Mode:", mode),
+            None => line("Mode:", &mode_with_rule_text(mode, &status.library_read_only)),
+        }
+        if let Some(why) = library_rules::text(&status.library_read_only) {
+            line("", why);
         }
     }
     if status.state.as_deref() == Some("signed-in") {
@@ -192,6 +213,14 @@ pub fn status_text(status: &AccountStatus, alone: bool) -> String {
         line("Last error:", &status.last_error);
     }
     out
+}
+
+/// The mode, with why a library that is to be read-write is not.
+fn mode_with_rule_text(mode: &str, library_read_only: &str) -> String {
+    match library_rules::short_text(library_read_only) {
+        Some(why) => format!("{mode} ({why})"),
+        None => mode.to_owned(),
+    }
 }
 
 /// An account that keeps a wish for read-only, in words.
@@ -214,10 +243,14 @@ fn switching_ways_out_text(prefix: &str) -> String {
 
 /// `account mode` with no mode given: the mode; of an account that waits to switch to
 /// read-only (`read_only_wish`: how many changes it has still to send), that and the two
-/// ways out; and `Account.LastError` when it says something. `tag` is what a success line
+/// ways out; why a library that is to be read-write is not (`library_read_only`, as sent); and
+/// `Account.LastError` when it says something. `tag` is what a success line
 /// starts with, `prefix` the command with the account chosen.
-pub fn mode_shown_text(tag: &str, prefix: &str, mode: &str, read_only_wish: Option<u64>, last_error: &str) -> String {
-    let mut out = format!("{tag}{mode}\n");
+pub fn mode_shown_text(tag: &str, prefix: &str, mode: &str, read_only_wish: Option<u64>, library_read_only: &str, last_error: &str) -> String {
+    let mut out = format!("{tag}{}\n", mode_with_rule_text(mode, library_read_only));
+    if let Some(why) = library_rules::text(library_read_only) {
+        out.push_str(&format!("{why}\n"));
+    }
     if let Some(unsent) = read_only_wish {
         let mut said = switching_text(unsent);
         said[..1].make_ascii_uppercase();
@@ -231,6 +264,26 @@ pub fn mode_shown_text(tag: &str, prefix: &str, mode: &str, read_only_wish: Opti
 
 /// `account mode read-write` of an account that waited to switch to read-only, done.
 pub const SWITCH_CANCELLED: &str = "Read-write: the switch to read-only is cancelled, and changes go on being uploaded.";
+
+/// `account mode read-write` that found nothing to switch, from what the account said before it:
+/// whether a switch to read-only waited, `Account.Mode`, and `Account.LibraryReadOnly` as sent, of a
+/// library that is on two-way sync all the same. `None`: the account was read-only.
+pub fn read_write_unchanged_text(was_switching: bool, mode: &str, library_read_only: &str) -> Option<&'static str> {
+    if was_switching {
+        return Some(SWITCH_CANCELLED);
+    }
+    library_rules::text(library_read_only).or((mode == "read-write").then_some("Already read-write."))
+}
+
+/// `account mode read-write`, done: the permission is given. `library_read_only` is
+/// `Account.LibraryReadOnly` as sent: a library that was just switched has not been asked for its
+/// owner's rules yet, or not since K1Drive was allowed to change it, which is no failure of the switch.
+pub fn read_write_done_text(library_read_only: &str) -> &'static str {
+    if matches!(LibraryReadOnly::from_word(library_read_only), Some(LibraryReadOnly::NotChecked | LibraryReadOnly::WritesNotGranted)) {
+        return "Two-way sync is on. It starts once SharePoint says that this library takes changes.";
+    }
+    library_rules::text(library_read_only).unwrap_or("Read-write: the folder's files can be changed.")
+}
 
 /// What came of `account mode read-only`, as the account says it afterwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,8 +331,8 @@ pub fn read_only_asked_text(tag: &str, prefix: &str, asked: ReadOnlyAsked) -> St
 /// as nothing then.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FolderStatus {
-    /// The service of the folder's account (`Account.Service`).
-    pub service: CloudService,
+    /// The drive of the folder's account.
+    pub drive: DriveKind,
     /// `Folder.Path`: empty with no folder.
     pub path: String,
     /// `Folder.State`.
@@ -351,7 +404,7 @@ pub struct FolderStatus {
 /// computer:` and `Always on this device:` for a folder that is not `waiting`; `Conflicts:` when there
 /// are any. `prefix` is how a suggested command starts.
 pub fn sync_status_text(status: &FolderStatus, prefix: &str, now: i64) -> String {
-    let changes_label = format!("Changes from {}:", status.service.name());
+    let changes_label = format!("Changes from {}:", status.drive.name());
     // The longest label, `Changes from Google Drive:` too, and two spaces.
     let w = SYNC_STATUS_WIDTH.max(changes_label.len() + 2);
     let mut out = String::new();
@@ -359,18 +412,18 @@ pub fn sync_status_text(status: &FolderStatus, prefix: &str, now: i64) -> String
     let state = status.state.as_deref().unwrap_or_default();
     line("Folder:", if status.path.is_empty() { "(none)" } else { &status.path });
     if let Some(overall) = &status.overall {
-        line("Overall:", &overall_text(overall, &status.trouble, status.retry_after, status.service));
+        line("Overall:", &overall_text(overall, &status.trouble, status.retry_after, status.drive));
     }
     if status.state.is_some() {
         line("State:", state);
     }
-    if let Some(files) = files_line(state, status.service) {
+    if let Some(files) = files_line(state, status.drive) {
         line("Files:", &files);
     }
     if !status.last_error.is_empty() {
         line("Last error:", &status.last_error);
     }
-    let name = status.service.name();
+    let name = status.drive.name();
     if CloudService::from_word(&status.source).is_some() {
         if let Some((listed, placed)) = status.items {
             line("Items:", &format!("{listed} in {name}, {placed} in the folder"));
@@ -405,10 +458,10 @@ pub fn sync_status_text(status: &FolderStatus, prefix: &str, now: i64) -> String
             line("Blocked:", &format!("{blocked} (see `{prefix} sync not-uploaded`)"));
         }
         for waiting in &status.removals_to_confirm {
-            line("Removed here:", &removals_to_confirm_text(waiting, prefix, status.service));
+            line("Removed here:", &removals_to_confirm_text(waiting, prefix));
         }
         if status.quota_full {
-            line("Waiting for space:", &space_waiting_text(status.quota_waiting, status.quota_waiting_bytes, status.service));
+            line("Waiting for space:", &space_waiting_text(status.quota_waiting, status.quota_waiting_bytes, status.drive));
         }
         if status.too_big > 0 {
             line("Too big for the space:", &format!("{} (see `{prefix} sync upload-queue`)", status.too_big));
@@ -420,7 +473,7 @@ pub fn sync_status_text(status: &FolderStatus, prefix: &str, now: i64) -> String
             line("Paused by itself:", &format!("{} (`{prefix} sync anyway` syncs now)", held_text(&status.held_back)));
         }
         if status.retry_after > 0 {
-            line("Asked to wait:", &asked_to_wait_text(status.retry_after, &status.retry_after_refusal, status.service));
+            line("Asked to wait:", &asked_to_wait_text(status.retry_after, &status.retry_after_refusal, status.drive));
         }
     }
     // A folder being brought up has its path and the state `waiting`: until its sync
@@ -440,7 +493,7 @@ pub fn sync_status_text(status: &FolderStatus, prefix: &str, now: i64) -> String
 }
 
 /// The width of `sync status`'s label column: `Always on this device:` is the
-/// longest label but `Changes from …:` of a service with a longer name, which widens it.
+/// longest label but `Changes from …:` of a drive with a longer name, which widens it.
 const SYNC_STATUS_WIDTH: usize = 24;
 
 /// `sync status`'s `Mode:` line: the account's mode, and for a read-write account whether
@@ -497,13 +550,13 @@ pub fn paused_text(until: i64, prefix: &str) -> String {
     }
 }
 
-/// `sync status`'s `Asked to wait:` line, while the `Retry-After` of the account's `service`
+/// `sync status`'s `Asked to wait:` line, while the `Retry-After` of the account's `drive`
 /// runs: the time left (`Transfers.RetryAfter`), what it means for a file that is not
 /// downloaded, and the first file a program was refused meanwhile
 /// (`Transfers.RetryAfterRefusal`), when one was.
-pub fn asked_to_wait_text(retry_after: u32, refusal: &str, service: CloudService) -> String {
+pub fn asked_to_wait_text(retry_after: u32, refusal: &str, drive: DriveKind) -> String {
     let mut said =
-        format!("{} left: {} asked for it; a file that is not downloaded cannot be read until then", seconds_text(u64::from(retry_after)), service.name());
+        format!("{} left: {} asked for it; a file that is not downloaded cannot be read until then", seconds_text(u64::from(retry_after)), drive.name());
     if !refusal.is_empty() {
         said.push_str(&format!(" (not read meanwhile: {refusal})"));
     }
@@ -533,9 +586,9 @@ pub fn held_text(reason: &str) -> &str {
 /// What reading a file does in a folder in `state`, for the states where that is known:
 /// `ready` (the folder's mount downloads it), `listing`, and `waiting`, a folder that is
 /// being brought up. `error` says nothing of it — `LastError` does — and `none` has no folder to talk
-/// about. `service` is the account's.
-fn files_line(state: &str, service: CloudService) -> Option<String> {
-    let name = service.name();
+/// about. `drive` is the account's.
+fn files_line(state: &str, drive: DriveKind) -> Option<String> {
+    let name = drive.name();
     match state {
         "ready" => Some(format!("a file that is not downloaded is read from {name} when something reads it")),
         "listing" => Some(format!("the folder is being filled with your {name}'s items")),

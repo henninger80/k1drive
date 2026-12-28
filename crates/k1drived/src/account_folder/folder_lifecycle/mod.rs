@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use super::sync_settings::SyncSettings;
 use super::wiring::{SyncPaths, Wiring};
 use crate::cloud_drives::CloudDrives;
-use crate::cloud_service::CloudService;
+use crate::cloud_service::DriveKind;
 use crate::config::AccountId;
 use crate::content_source::source;
 use crate::folder::root::SyncRoot;
@@ -143,9 +143,9 @@ impl FolderLifecycle {
         })
     }
 
-    /// The account's service, which never changes.
-    fn service(&self) -> CloudService {
-        self.wiring.account_section.service()
+    /// The account's drive, as texts name it. It never changes.
+    fn drive_kind(&self) -> DriveKind {
+        self.wiring.account_section.drive_kind()
     }
 
     /// The account this is the folder of.
@@ -163,8 +163,7 @@ impl FolderLifecycle {
     /// not the folder's is told to the account, which records it and works its mode out
     /// again.
     fn neighbours(&self) -> listing_cycle::Neighbours {
-        let folder_drive = Arc::clone(&self.wiring.folder_drive);
-        listing_cycle::Neighbours { drive_seen: Arc::new(move |drive| folder_drive.drive_seen(drive)) }
+        listing_cycle::Neighbours { folder_drive: Arc::clone(&self.wiring.folder_drive) }
     }
 
     /// The drives a folder shows; without them, none can be registered.

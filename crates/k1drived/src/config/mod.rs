@@ -31,7 +31,7 @@ pub(crate) use atomic::write_atomic;
 pub use config_trouble::{AccountHold, ConfigTrouble};
 pub use ids::{AccountId, DriveId};
 pub use model::{DOWNLOAD_AFTER, 
-    check_label, signed_in_label, AccountConfig, Config, HoldSettings, Mode, OnBattery, RootConfig, SecretStoreKind,
+    check_label, library_label, signed_in_label, LibraryConfig, AccountConfig, Config, HoldSettings, Mode, OnBattery, RootConfig, SecretStoreKind,
     SecretStoreSetting,
     TransfersConfig, DEFAULT_FREE_SPACE_RESERVE_GB, FALLBACK_LABEL,
 };

@@ -157,7 +157,7 @@ fn a_onedrive_is_added_in_the_mode_chosen() {
     assert_eq!((app.dialog.as_ref(), app.page), (None, SIGN_IN));
 }
 
-/// Add Account with Own Application asks for the registration, and its Next asks how the
+/// Add Drive with Own Application asks for the registration, and its Next asks how the
 /// account syncs, whose Sign In… adds it with that registration in that mode; while an adding
 /// waits for its browser, it shows that adding's page.
 #[test]
@@ -452,6 +452,7 @@ fn the_window_waits_for_the_open_folder_dialog() {
         Action::RefreshAccountInfo,
         Action::SetTwoWay(false),
         Action::AllowAllFiles,
+        Action::AddSharePointLibrary,
         Action::SwitchToReadOnlyNow,
         Action::KeepTwoWay,
         Action::SetThumbnails(false),
@@ -1121,4 +1122,161 @@ fn the_menu_of_space_asks_before_it_frees_the_whole_folder_and_goes_with_the_pag
     assert_eq!(asked, [AccountCall::ItemMenu { number: 3, path: "/home/u/aaaa/a.txt".into() }]);
     app.action(Action::SelectAccount(1), start);
     assert_eq!(app.list.record(FIRST).unwrap().space.menu, None);
+}
+
+fn daemon(event: DaemonEvent) -> Message {
+    Message::Bus(Event::Daemon(event))
+}
+
+fn daemon_calls(commands: &[Command]) -> Vec<DaemonCall> {
+    commands.iter().filter_map(|command| if let Command::Call(Call::Daemon(call)) = command { Some(call.clone()) } else { None }).collect()
+}
+
+fn chosen(account: &str, mode: &str) -> Action {
+    Action::AccountChosen { account: account.into(), mode: mode.into() }
+}
+
+fn library_sign_in(attempt: u64, account: Option<&str>, registration: AppRegistration, mode: &str) -> Vec<DaemonCall> {
+    vec![DaemonCall::SignInForLibrary { attempt, account: account.map(path), registration, mode: mode.into() }]
+}
+
+/// Add SharePoint Library asks who it is added with and how it syncs: someone signed in, whoever
+/// signs in in the browser, or whoever does with an app registration typed next.
+#[test]
+fn a_library_is_added_with_the_account_and_mode_chosen() {
+    let now = Instant::now();
+    let mut app = app(&[FIRST]);
+    // Of no open question: nothing.
+    assert!(app.action(chosen(FIRST, READ_ONLY), now).is_empty());
+    app.action(Action::AddSharePointLibrary, now);
+    assert_eq!(app.dialog, Some(Dialog { kind: LIBRARY_ACCOUNT.into(), ..Dialog::default() }));
+    for (account, mode) in [(FIRST, ""), (SECOND, READ_ONLY), ("", READ_ONLY)] {
+        assert!(app.action(chosen(account, mode), now).is_empty());
+        assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(LIBRARY_ACCOUNT), "{account:?} {mode:?}");
+    }
+    assert_eq!(daemon_calls(&app.action(chosen(FIRST, READ_ONLY), now)), library_sign_in(1, Some(FIRST), AppRegistration::default(), READ_ONLY));
+    assert_eq!((app.dialog.as_ref(), app.page), (None, SIGN_IN));
+    assert_eq!(app.browser_wait().map(|wait| wait.kind), Some(BrowserSignIn::Library));
+
+    // Failed: its page says why, and Try Again asks the same.
+    app.message(daemon(DaemonEvent::SignInStarted { attempt: 1, answer: Err("no listener".into()) }), now);
+    assert_eq!(app.page, SIGN_IN);
+    assert_eq!(daemon_calls(&app.action(Action::RetrySignIn, now)), library_sign_in(2, Some(FIRST), AppRegistration::default(), READ_ONLY));
+    app.message(daemon(DaemonEvent::SignInStarted { attempt: 2, answer: Err("no listener".into()) }), now);
+
+    app.action(Action::AddSharePointLibrary, now);
+    assert_eq!(daemon_calls(&app.action(chosen(ANOTHER_ACCOUNT, READ_WRITE), now)), library_sign_in(3, None, AppRegistration::default(), READ_WRITE));
+    app.message(daemon(DaemonEvent::SignInStarted { attempt: 3, answer: Err("no listener".into()) }), now);
+
+    app.action(Action::AddSharePointLibrary, now);
+    assert!(app.action(chosen(ANOTHER_WITH_OWN_APPLICATION, READ_WRITE), now).is_empty());
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(LIBRARY_APPLICATION));
+    assert!(app.action(Action::RegistrationAccepted(own("contoso/x")), now).is_empty());
+    assert_eq!(daemon_calls(&app.action(Action::RegistrationAccepted(own("organizations")), now)), library_sign_in(4, None, own("organizations"), READ_WRITE));
+}
+
+/// `app` with Add Library open, its sign-in numbered 4.
+fn finding(now: Instant) -> App {
+    let mut app = app(&[FIRST]);
+    app.action(Action::AddSharePointLibrary, now);
+    app.action(chosen(FIRST, READ_ONLY), now);
+    let commands = app.message(daemon(DaemonEvent::SignInStarted { attempt: 1, answer: Ok((4, String::new())) }), now);
+    assert_eq!(daemon_calls(&commands), [DaemonCall::FindSites { sign_in: 4, number: 1, text: None }]);
+    assert!(commands.contains(&Command::ShowWindow));
+    assert_eq!((dialog(&app).map(|(kind, _)| kind), app.page), (Some(ADD_LIBRARY), STATUS));
+    app
+}
+
+#[test]
+fn add_library_shows_the_library_it_added_once_listed() {
+    let now = Instant::now();
+    let mut app = finding(now);
+    app.action(Action::LibraryChoose("https://contoso.sharepoint.com/sites/a/Documents".to_owned()), now);
+    app.action(Action::LibraryFolderTyped("~/Documents".to_owned()), now);
+    assert_eq!(
+        daemon_calls(&app.action(Action::AddLibrary, now)),
+        [DaemonCall::AddLibrary { sign_in: 4, address: "https://contoso.sharepoint.com/sites/a/Documents".to_owned(), folder: "/home/u/Documents".to_owned() }]
+    );
+    assert!(app.action(Action::CloseDialog, now).is_empty());
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(ADD_LIBRARY), "Escape does not lose the answer to the Add");
+    app.message(daemon(DaemonEvent::LibraryAdded { sign_in: 4, answer: Ok(path(SECOND)) }), now);
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(ADD_LIBRARY), "open until the library is listed");
+    app.message(listed(&[FIRST, SECOND]), now);
+    assert_eq!(app.dialog, None);
+    assert!(app.list.library_finder.is_none());
+    assert_eq!(app.current().unwrap().path.as_str(), SECOND);
+    assert_eq!(app.page, STATUS);
+}
+
+/// Add Library closed gives its sign-in up; the service gone closes it.
+#[test]
+fn add_library_closes_with_its_sign_in() {
+    let now = Instant::now();
+    let mut app = finding(now);
+    assert_eq!(daemon_calls(&app.action(Action::CloseDialog, now)), [DaemonCall::CancelSignIn { number: 4 }]);
+    assert_eq!(app.dialog, None);
+    let mut app = finding(now);
+    app.message(daemon(DaemonEvent::OwnerChanged(false)), now);
+    assert_eq!(app.dialog, None);
+}
+
+#[test]
+fn a_folder_picked_for_add_library_goes_in_its_field() {
+    let now = Instant::now();
+    let mut app = finding(now);
+    let commands = app.action(Action::LibraryChooseFolder, now);
+    assert!(commands.contains(&Command::ChooseFolder));
+    app.message(Message::FolderPicked(Some("/home/u/Team".to_owned())), now);
+    assert_eq!(app.list.library_finder.as_ref().unwrap().folder, "~/Team");
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(ADD_LIBRARY));
+}
+
+/// Add OneDrive offers the people of the libraries here first, whose OneDrive needs no new sign-in,
+/// and whoever signs in in the browser; with nobody to offer it asks how it syncs alone.
+#[test]
+fn a_onedrive_is_added_with_the_person_of_a_library() {
+    let now = Instant::now();
+    let mut app = app(&[FIRST]);
+    app.action(Action::AddAccount, now);
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(MODE_CHOICE));
+    app.action(Action::CloseDialog, now);
+
+    let account = &mut app.list.record_mut(FIRST).unwrap().account;
+    (account.state, account.person, account.library.0) = ("signed-in".into(), "P1".into(), "Documents".into());
+    app.action(Action::AddAccount, now);
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(ONEDRIVE_ACCOUNT));
+    assert!(app.action(chosen(SECOND, READ_ONLY), now).is_empty(), "no account here");
+    let calls = daemon_calls(&app.action(chosen(FIRST, READ_ONLY), now));
+    assert_eq!(calls, [DaemonCall::SignInBeside { attempt: 1, account: path(FIRST), mode: READ_ONLY.into() }]);
+    // No page to open: the end comes by itself.
+    assert!(app.message(daemon(DaemonEvent::SignInStarted { attempt: 1, answer: Ok((7, String::new())) }), now).is_empty());
+    let ended = DaemonEvent::SignInFinished { number: 7, outcome: "signed-in".into(), message: String::new(), account: SECOND.into() };
+    app.message(daemon(ended), now);
+    app.message(daemon(DaemonEvent::Fetched(Ok(of([("List", Variant::from(vec![path(FIRST), path(SECOND)]))])))), now);
+    assert_eq!((app.current_path(), app.page), (Some(path(SECOND)), STATUS));
+
+    let mut app = self::app(&[FIRST]);
+    let account = &mut app.list.record_mut(FIRST).unwrap().account;
+    (account.state, account.library.0) = ("signed-in".into(), "Documents".into());
+    app.action(Action::AddAccount, now);
+    let calls = daemon_calls(&app.action(chosen(ANOTHER_ACCOUNT, READ_WRITE), now));
+    assert!(matches!(calls.as_slice(), [DaemonCall::SignIn { attempt: 1, .. }]), "{calls:?}");
+}
+
+/// Sign Out asks where another drive stops too, and signs out at once where none does.
+#[test]
+fn a_sign_out_asks_only_where_other_drives_stop() {
+    let now = Instant::now();
+    let mut app = app(&[FIRST, SECOND]);
+    for path in [FIRST, SECOND] {
+        let account = &mut app.list.record_mut(path).unwrap().account;
+        (account.state, account.person) = ("signed-in".into(), "P1".into());
+    }
+    let signed_out = |commands: Vec<Command>| commands.iter().any(|command| matches!(command, Command::Call(Call::Account(_, AccountCall::SignOut))));
+    app.action(Action::Search(String::new()), now);
+    assert!(!signed_out(app.action(Action::SignOut, now)));
+    assert_eq!(dialog(&app).map(|(kind, _)| kind), Some(SIGN_OUT));
+    assert!(signed_out(app.action(Action::AcceptDialog, now)));
+    app.list.record_mut(SECOND).unwrap().account.state = "signed-out".into();
+    assert!(signed_out(app.action(Action::SignOut, now)));
 }

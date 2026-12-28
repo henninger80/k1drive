@@ -1,12 +1,13 @@
 //! The observable account state; the D-Bus layer turns changes into PropertiesChanged.
 
-use crate::cloud_service::ForService;
+use crate::cloud_service::ForDrive;
 use std::sync::Arc;
 
 use tokio::sync::watch;
 
 use crate::account::account_trouble::AccountTrouble;
 use crate::account::quota::QuotaFigures;
+use k1drive_cloud::LibraryReadOnly;
 use crate::config::{AppRegistration, Mode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,8 +70,11 @@ pub struct AccountSnapshot {
     pub registration_changes: u64,
     /// `Account.Label`: what the account is called here, as `config.toml` keeps it.
     pub label: String,
-    /// The account's service, which never changes: whose words `LastError` says.
-    pub service: crate::cloud_service::CloudService,
+    /// The account's drive, which never changes: what `LastError` names.
+    pub drive: crate::cloud_service::DriveKind,
+    /// `Account.Person`: who the account signs in as, by the id the service gives them, as
+    /// `config.toml` keeps it; empty until known. A sign-out leaves it.
+    pub person: String,
     pub display_name: String,
     pub email: String,
     /// The account's one quota (`crate::account::quota`); 0 and empty until read.
@@ -92,12 +96,18 @@ pub struct AccountSnapshot {
     pub granted_scopes: String,
     /// What the last token was valid for when that was more than a read-only request asked
     /// for: consent Microsoft still holds (limitations log F66). Such a token is used to read
-    /// only, `TokenExport` hands it out to nobody, and `LastError` says so. Empty otherwise.
+    /// only, `TokenExport` hands it out to nobody, and `LastError` says so, unless another drive
+    /// of the same sign-in is read-write. Empty otherwise.
     pub wider_grant: String,
     /// The drive the account's token was last seen to reach (`GET /me/drive` at a sign-in,
     /// at `RefreshInfo`, or for `TokenExport.ReadWrite`). The account is
     /// read-write only while it is the drive `config.toml` records.
     pub live_drive: String,
+    /// Why the account's drive, a SharePoint library, takes no changes by a rule of its owner, as
+    /// it was last read; `None` when it takes them. `NotChecked` until it was asked. While
+    /// `config.toml` says read-only, a reason SharePoint gave or `NotChecked`
+    /// (`k1drive_cloud::library_rule_while_read_only`).
+    pub library_rule: Option<LibraryReadOnly>,
     /// The kind of account, as its service last said it at a start or a sign-in; `None` until
     /// it did. Kept when the account signs out: the account is the same one.
     pub account_kind: Option<k1drive_cloud::AccountKind>,
@@ -117,7 +127,8 @@ impl Default for AccountSnapshot {
             registration: AppRegistration::BuiltIn,
             registration_changes: 0,
             label: String::new(),
-            service: crate::cloud_service::CloudService::OneDrive,
+            drive: crate::cloud_service::DriveKind::OneDrive,
+            person: String::new(),
             display_name: String::new(),
             email: String::new(),
             quota: QuotaFigures::default(),
@@ -126,6 +137,7 @@ impl Default for AccountSnapshot {
             granted_scopes: String::new(),
             wider_grant: String::new(),
             live_drive: String::new(),
+            library_rule: Some(LibraryReadOnly::NotChecked),
             account_kind: None,
             all_files_consent: Default::default(),
         }
@@ -133,11 +145,17 @@ impl Default for AccountSnapshot {
 }
 
 impl AccountSnapshot {
+    /// Why two-way sync cannot be turned on, whichever mode was chosen: a reason SharePoint gave for
+    /// the library. The one decision of it: `SetMode` refuses by it, and `Account.TwoWaySyncRuledOutBy` sends it.
+    pub fn find_what_rules_out_two_way_sync(&self) -> Option<LibraryReadOnly> {
+        self.library_rule.filter(|reason| reason.rules_out_two_way_sync())
+    }
+
     /// `LastError` as published: what went wrong, or with nothing wrong the mode's note.
     pub fn published_error(&self) -> String {
         match (&self.trouble, &self.mode_note) {
-            (Some(trouble), _) => trouble.said(self.service).to_string(),
-            (None, Some(note)) => note.said(self.service).to_string(),
+            (Some(trouble), _) => trouble.said(self.drive).to_string(),
+            (None, Some(note)) => note.said(self.drive).to_string(),
             (None, None) => String::new(),
         }
     }
@@ -214,6 +232,20 @@ pub enum WritesRefusal {
     SignInToWrite,
     /// Which drive the sign-in reaches has not been seen yet.
     DriveNotSeen,
+    /// The drive is a SharePoint library that is not to be written to, or not known to be one that is. No error,
+    /// and nothing the sign-in could change: `Account.LibraryReadOnly` says it, and `LastError`
+    /// does not.
+    Library(LibraryReadOnly),
+}
+
+impl WritesRefusal {
+    /// Why the library takes no changes, where that is the refusal.
+    pub fn of_library(&self) -> Option<LibraryReadOnly> {
+        match self {
+            Self::Library(reason) => Some(*reason),
+            _ => None,
+        }
+    }
 }
 
 /// Shared, observable account state.

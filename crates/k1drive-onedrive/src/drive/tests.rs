@@ -9,7 +9,8 @@ use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
-use k1drive_oauth::token::{AuthError, StaticToken};
+use k1drive_cloud::{UploadPart, UploadSession};
+use k1drive_oauth::token::{AuthError, SiteAccess, StaticToken};
 
 fn client(server: &MockServer) -> DriveClient {
     let base = Url::parse(&format!("{}/", server.uri())).unwrap();
@@ -173,11 +174,11 @@ async fn a_missing_item_is_not_found() {
 
 #[tokio::test]
 async fn a_partial_answer_starts_where_its_content_range_says() {
-    let server = MockServer::start().await;
+    let (graph, server) = (MockServer::start().await, MockServer::start().await);
     Mock::given(method("GET")).and(path("/dl")).and(header("range", "bytes=4-"))
         .respond_with(ResponseTemplate::new(206).insert_header("content-range", "bytes 4-9/10").set_body_bytes(b"456789".to_vec()))
         .mount(&server).await;
-    let download = client(&server).download(&format!("{}/dl", server.uri()), 4, None).await.unwrap();
+    let download = client(&graph).download(&format!("{}/dl", server.uri()), 4, None).await.unwrap();
     assert_eq!(download.served_from, 4);
     assert_eq!(read_all(download).await, b"456789");
     let sent = &server.received_requests().await.unwrap()[0];
@@ -439,7 +440,7 @@ async fn a_fragment_whose_read_failed_leaves_the_service_reachable() {
     let size = 2 * k1drive_cloud::UploadPart::READ as u64;
     let part = k1drive_cloud::UploadPart::new(Arc::new(FailingAfterFirstRead), 0, size).unwrap();
 
-    let session = k1drive_cloud::UploadSession { address: format!("{}/up/s1", server.uri()), expires_at: None, size };
+    let session = k1drive_cloud::UploadSession { address: format!("{}/up/s1", server.uri()), expires_at: None, size, mtime: 0 };
     let refused = drive.send_fragment(&session, &part).await.unwrap_err();
 
     assert!(matches!(refused, WriteError::PartNotRead(k1drive_cloud::ContentNotRead::Failed { errno: 5 })), "{refused:?}");
@@ -497,4 +498,120 @@ async fn a_quota_with_figures_below_0_or_none_is_read() {
         Mock::given(method("GET")).and(path("/me/drive")).respond_with(ResponseTemplate::new(200).set_body_json(&said)).mount(&server).await;
         assert_eq!(client(&server).quota().await.unwrap(), read, "{said}");
     }
+}
+
+/// Hands out the token `SITE1` for any host until it is rejected, then `SITE2`; Graph's is `T`.
+#[derive(Default)]
+pub(super) struct SiteTokens {
+    is_rejected: AtomicBool,
+    /// The tokens may not write to libraries.
+    pub(super) is_reading_alone: AtomicBool,
+    asked: std::sync::Mutex<Vec<(String, SiteAccess)>>,
+}
+
+#[async_trait::async_trait]
+impl TokenSource for SiteTokens {
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Ok("T".into())
+    }
+    async fn reject(&self, token: &str) {
+        assert_eq!(token, "SITE1", "a second refusal is not answered by a third token");
+        self.is_rejected.store(true, Ordering::SeqCst);
+    }
+    async fn site_token(&self, host: &str, access: SiteAccess) -> Result<String, AuthError> {
+        self.asked.lock().unwrap().push((host.to_owned(), access));
+        Ok(if self.is_rejected.load(Ordering::SeqCst) { "SITE2".into() } else { "SITE1".into() })
+    }
+    async fn site_token_scope(&self, host: &str) -> Result<String, AuthError> {
+        let files = if self.is_reading_alone.load(Ordering::SeqCst) { "Files.Read.All" } else { "Files.ReadWrite.All" };
+        // Files.ReadWrite is of the person's own files alone.
+        Ok(format!("https://{host}/Files.ReadWrite https://{host}/{files} https://{host}/Sites.Read.All"))
+    }
+}
+
+/// A client of `graph` for whom every address under `/site/` is a SharePoint host's with no
+/// authorisation of its own.
+pub(super) fn client_with_sites(graph: &MockServer, tokens: &Arc<SiteTokens>) -> DriveClient {
+    let base = Url::parse(&format!("{}/", graph.uri())).unwrap();
+    let tokens: Arc<dyn TokenSource> = Arc::<SiteTokens>::clone(tokens);
+    let find_site = |url: &Url| url.path().starts_with("/site/").then(|| "contoso.sharepoint.com".to_owned());
+    DriveClient { find_site, ..DriveClient::new(base, tokens, &HttpClient::direct()) }
+}
+
+async fn authorisations(server: &MockServer) -> Vec<Option<String>> {
+    let sent = server.received_requests().await.unwrap();
+    sent.iter().map(|request| request.headers.get("authorization").map(|value| value.to_str().unwrap().to_owned())).collect()
+}
+
+#[tokio::test]
+async fn an_address_with_no_authorisation_of_its_own_gets_its_hosts_token_and_another_once_it_is_refused() {
+    let (graph, sharepoint) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("GET")).and(path("/site/dl")).and(header("authorization", "Bearer SITE2")).and(header("range", "bytes=2-3"))
+        .respond_with(ResponseTemplate::new(206).insert_header("content-range", "bytes 2-3/5").set_body_bytes(b"cd".to_vec()))
+        .mount(&sharepoint).await;
+    Mock::given(method("GET")).and(path("/site/dl")).respond_with(ResponseTemplate::new(401)).mount(&sharepoint).await;
+    let tokens = Arc::new(SiteTokens::default());
+    let download = client_with_sites(&graph, &tokens).download(&format!("{}/site/dl", sharepoint.uri()), 2, Some(4)).await.unwrap();
+    assert_eq!(read_all(download).await, b"cd");
+    assert_eq!(authorisations(&sharepoint).await, [Some("Bearer SITE1".to_owned()), Some("Bearer SITE2".to_owned())]);
+    let asked = ("contoso.sharepoint.com".to_owned(), SiteAccess::Read);
+    assert_eq!(*tokens.asked.lock().unwrap(), [asked.clone(), asked]);
+}
+
+/// A second `401` is the token's fault, not the session's, which the next try goes on with; a
+/// `403` is the session's end, as ever.
+#[tokio::test]
+async fn an_upload_session_goes_with_its_hosts_token_and_outlives_a_refused_one() {
+    let (graph, sharepoint) = (MockServer::start().await, MockServer::start().await);
+    for (at, status) in [("/site/taken", 201), ("/site/unauthorised", 401), ("/site/ended", 403)] {
+        Mock::given(method("PUT")).and(path(at)).respond_with(ResponseTemplate::new(status).set_body_json(json!({"id": "N", "name": "a", "eTag": "e"}))).mount(&sharepoint).await;
+    }
+    let part = || UploadPart::new(Arc::new(bytes::Bytes::from_static(b"hello")), 0, 5).unwrap();
+    let session = |at: &str| UploadSession { address: format!("{}/site/{at}", sharepoint.uri()), expires_at: None, size: 5, mtime: 0 };
+    let tokens = Arc::new(SiteTokens::default());
+    let drive = client_with_sites(&graph, &tokens);
+    assert!(matches!(drive.send_fragment(&session("taken"), &part()).await, Ok(FragmentOutcome::Done(_))));
+    assert!(matches!(drive.send_fragment(&session("ended"), &part()).await, Err(WriteError::SessionGone)));
+    assert!(matches!(drive.send_fragment(&session("unauthorised"), &part()).await, Err(WriteError::Transient(_))));
+    assert_eq!(authorisations(&sharepoint).await, ["SITE1", "SITE1", "SITE1", "SITE2"].map(|token| Some(format!("Bearer {token}"))));
+    assert!(tokens.asked.lock().unwrap().iter().all(|(_, access)| *access == SiteAccess::Write));
+}
+
+#[tokio::test]
+async fn a_file_graph_serves_itself_is_read_from_graph_with_the_accounts_token() {
+    let graph = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/me/drive/items/X/content")).and(header("authorization", "Bearer T"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+        .mount(&graph).await;
+    let drive = client(&graph);
+    let address = drive.content_url("X").await.unwrap();
+    assert_eq!(address, format!("{}/me/drive/items/X/content", graph.uri()));
+    assert_eq!(read_all(drive.download(&address, 2, None).await.unwrap()).await, b"llo");
+}
+
+/// An organization may have Graph give its own addresses instead of SharePoint's (`UseGraphUrl`).
+/// Graph is known by its origin: the other servers here are of its host, on other ports.
+#[tokio::test]
+async fn an_address_of_graph_gets_the_accounts_token_and_no_redirect_takes_it_on() {
+    let (graph, elsewhere) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("GET")).and(path("/drives/D/items/X/contentStream")).and(header("authorization", "Bearer T"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello".to_vec()))
+        .mount(&graph).await;
+    Mock::given(method("PUT")).and(path("/uploads/1")).and(header("authorization", "Bearer T"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "N", "name": "a", "eTag": "e"})))
+        .mount(&graph).await;
+    Mock::given(method("GET")).and(path("/moved"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", format!("{}/contentStream", elsewhere.uri())))
+        .mount(&graph).await;
+    Mock::given(path("/contentStream")).respond_with(ResponseTemplate::new(200)).mount(&elsewhere).await;
+    let drive = client(&graph);
+    assert_eq!(read_all(drive.download(&format!("{}/drives/D/items/X/contentStream", graph.uri()), 0, None).await.unwrap()).await, b"hello");
+    let session = UploadSession { address: format!("{}/uploads/1", graph.uri()), expires_at: None, size: 5, mtime: 0 };
+    let part = UploadPart::new(Arc::new(bytes::Bytes::from_static(b"hello")), 0, 5).unwrap();
+    assert!(matches!(drive.send_fragment(&session, &part).await, Ok(FragmentOutcome::Done(_))));
+
+    assert!(drive.download(&format!("{}/moved", graph.uri()), 0, None).await.is_err());
+    assert!(authorisations(&elsewhere).await.is_empty(), "the redirect is not followed");
+    drive.download(&format!("{}/contentStream", elsewhere.uri()), 0, None).await.unwrap();
+    assert_eq!(authorisations(&elsewhere).await, [None]);
 }

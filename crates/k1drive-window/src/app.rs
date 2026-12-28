@@ -6,28 +6,35 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use k1drive_dbus::overall::Reason;
-use k1drive_text::CloudService;
+use k1drive_text::{CloudService, DriveKind};
 use zbus::OwnedObjectPath;
 
 use crate::account_connection::{AccountEvent, CallError, RemovalsAnswer, UnsentPurpose};
 use crate::account_list::{AccountList, ListEffects};
 use crate::account_record::{AccountRecord, Effects, READ_ONLY, READ_WRITE};
 use crate::app_registration::{self, AppRegistration};
-use crate::daemon_connection::{Call, Event, ManualProxy};
+use crate::daemon_connection::{Call, DaemonCall, Event, ManualProxy};
 use crate::folder_choice::{FolderAnswer, FolderRefusal};
+use crate::library_finder::LibraryFinder;
+use crate::people_view;
 use crate::settings_view::{DesktopSettings, ON_BATTERY, PROXY};
-use crate::sign_in_wait::BrowserSignIn;
+use crate::sign_in_wait::{BrowserSignIn, SignInPurpose, SignInRequest};
 use crate::notifier::{Notice, Notifier};
 use crate::removals_notice::{NoticeChange, RemovalsNotices};
 use crate::transfer_jobs::{Direction, JobCommand, JobIds, TransferEnd, TransferJobs};
 use crate::tray_icons::TrayDeed;
 use crate::window_view::{
-    self, Presence, APP_REGISTRATION, GOOGLE_DRIVE, GOOGLE_REGISTRATION, ISSUES, MODE_CHOICE, OWN_APPLICATION, REFUSED_ANOTHER_FOLDER,
+    self, Presence, ADD_LIBRARY, APP_REGISTRATION, GOOGLE_DRIVE, GOOGLE_REGISTRATION, ISSUES, LIBRARY_ACCOUNT, LIBRARY_APPLICATION, MODE_CHOICE, ONEDRIVE_ACCOUNT, SIGN_OUT, OWN_APPLICATION, REFUSED_ANOTHER_FOLDER,
     REFUSED_FOLDER, SIGN_IN, SPACE, STATUS, TYPED_ANOTHER_FOLDER, TYPED_FOLDER,
 };
 use crate::item_menu::ItemMenuEntry;
 use crate::space_page::{SpaceAction, AT_NOTHING};
 use crate::{folder_choice, issues_view, settings_view, status_view};
+
+/// Who a SharePoint library is added with, when it is no account listed: whoever signs in in the
+/// browser, with K1Drive's app registration or with the user's own.
+pub const ANOTHER_ACCOUNT: &str = "another";
+pub const ANOTHER_WITH_OWN_APPLICATION: &str = "anotherWithOwnApplication";
 
 /// How long after the skipped count moved the list is read again, however often it moves.
 const SKIPPED_RELOAD: Duration = Duration::from_secs(1);
@@ -64,6 +71,11 @@ pub enum Action {
     /// Add Google Drive…: the dialog that asks for the app registration, Google's always the
     /// user's own.
     AddGoogleDrive,
+    /// Add SharePoint Library…: the dialog that asks who it is added with, and how it syncs.
+    AddSharePointLibrary,
+    /// Next of that dialog: the object of the account whose person it is, or
+    /// [`ANOTHER_ACCOUNT`] or [`ANOTHER_WITH_OWN_APPLICATION`], and the mode.
+    AccountChosen { account: String, mode: String },
     /// Sign In… of the dialog that asks how an account being added syncs, with the mode chosen.
     AddInMode(String),
     /// Try Again on the page of an adding that failed: the same sign-in, asked again.
@@ -122,6 +134,19 @@ pub enum Action {
     RemoveIgnorePattern(String),
     SignOut,
 
+    /// Search of Add Library: the sites the text finds, or those followed for none.
+    LibrarySearch(String),
+    /// A site of Add Library opened or closed, by its id.
+    LibraryToggleSite(String),
+    /// A library of Add Library chosen, or an address pasted.
+    LibraryChoose(String),
+    /// The folder typed in Add Library.
+    LibraryFolderTyped(String),
+    /// Choose… beside Add Library's folder: the desktop's dialog that picks it.
+    LibraryChooseFolder,
+    /// Add of Add Library.
+    AddLibrary,
+
     SetStartAtLogin(bool),
     SetShowProgress(bool),
     SetShowInPlaces(bool),
@@ -177,17 +202,27 @@ pub struct Dialog {
     /// The service of the account an adding adds, and the app registration it signs in with.
     pub service: CloudService,
     pub registration: Option<AppRegistration>,
+    /// The mode chosen before the app registration a SharePoint library is added with is asked.
+    pub mode: String,
     pub refusal: Option<FolderRefusal>,
 }
 
-/// The desktop's dialog that picks a folder, while it is open: the account it picks for, the
-/// one it was asked for last; whether the folder picked takes the place of the one the account
-/// has, which is forgotten only then; and whether it stands over the window, as its parent.
+/// The desktop's dialog that picks a folder, while it is open: what it picks for, and whether it
+/// stands over the window, as its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FolderDialog {
-    account: OwnedObjectPath,
-    replace: bool,
+    target: FolderTarget,
     over_window: bool,
+}
+
+/// What a folder is picked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FolderTarget {
+    /// The account it was asked for last; with `replace`, the folder picked takes the place of
+    /// the one the account has, which is forgotten only then.
+    Account { account: OwnedObjectPath, replace: bool },
+    /// The library Add Library adds: the folder goes in its field.
+    Library,
 }
 
 /// A folder sent to the service to be an account's, while its answer is awaited: the window
@@ -218,7 +253,7 @@ enum RefusalPlace {
 pub struct BrowserWait {
     pub kind: BrowserSignIn,
     pub account: Option<OwnedObjectPath>,
-    pub service: CloudService,
+    pub drive: DriveKind,
     pub own_registration: bool,
     pub url: String,
 }
@@ -449,8 +484,16 @@ impl App {
             }
             Message::FolderPicked(folder) => {
                 let dialog = self.folder_dialog.take();
-                if let (Some(dialog), Some(folder)) = (dialog, folder) {
-                    self.folder_picked(dialog.account, dialog.replace, folder, RefusalPlace::Message, &mut commands);
+                match (dialog.map(|dialog| dialog.target), folder) {
+                    (Some(FolderTarget::Library), Some(folder)) => {
+                        if let Some(finder) = &mut self.list.library_finder {
+                            finder.folder = crate::folder_text::text(&folder, &self.home);
+                        }
+                    }
+                    (Some(FolderTarget::Account { account, replace }), Some(folder)) => {
+                        self.folder_picked(account, replace, folder, RefusalPlace::Message, &mut commands);
+                    }
+                    _ => {}
                 }
             }
             Message::NoFolderChooser => {
@@ -501,7 +544,7 @@ impl App {
                 let jobs = self.jobs.entry((record.path.clone(), direction)).or_insert_with(|| TransferJobs::new(direction));
                 let end = ended.filter(|(path, end)| **path == record.path && end.direction == direction).map(|(_, end)| end);
                 jobs.follow_service(record.service_departures);
-                jobs.follow_account(record.account.service);
+                jobs.follow_account(record.drive_kind());
                 if !record.sync_available || !self.desktop.show_progress {
                     // The service not read, or gone: every job shown fails, rather than freeze. The setting off: they go without a word.
                     out.extend(if record.sync_available { jobs.kill_all() } else { jobs.fail_all("the K1Drive service stopped") });
@@ -519,8 +562,8 @@ impl App {
                 if let Some(end) = end {
                     // The reason is a code: the job says it in words.
                     let why = match direction {
-                        Direction::Upload => status_view::upload_reason_text(&end.reason, record.account.service),
-                        Direction::Download => k1drive_text::download_failures::text(&end.reason, record.account.service),
+                        Direction::Upload => status_view::upload_reason_text(&end.reason, record.drive_kind()),
+                        Direction::Download => k1drive_text::download_failures::text(&end.reason, record.drive_kind()),
                     };
                     out.extend(jobs.end(end.id, end.outcome, &why, account, &mut self.job_ids, now));
                 }
@@ -575,12 +618,20 @@ impl App {
             self.show_page(STATUS);
             self.choose_folder(account, false, commands);
         }
+        // The browser stood over the window, which waits for the user again.
+        if effects.finds_library {
+            self.dialog = Some(Dialog { kind: ADD_LIBRARY.to_owned(), ..Dialog::default() });
+            commands.push(Command::ShowWindow);
+        }
     }
 
-    /// The service of the account the dialog that picks a folder picks for.
-    pub fn folder_dialog_service(&self) -> CloudService {
-        let account = self.folder_dialog.as_ref().and_then(|dialog| self.list.record(dialog.account.as_str()));
-        account.map(|record| record.account.service).unwrap_or_default()
+    /// The drive the dialog that picks a folder picks for.
+    pub fn folder_dialog_drive(&self) -> DriveKind {
+        match self.folder_dialog.as_ref().map(|dialog| &dialog.target) {
+            Some(FolderTarget::Account { account, .. }) => self.list.record(account.as_str()).map(AccountRecord::drive_kind).unwrap_or_default(),
+            Some(FolderTarget::Library) => DriveKind::SharePoint,
+            None => DriveKind::OneDrive,
+        }
     }
 
     /// The dialog that picks the folder of `account`, in place of the one it has when `replace`.
@@ -588,7 +639,7 @@ impl App {
     /// takes no other action.
     fn choose_folder(&mut self, account: OwnedObjectPath, replace: bool, commands: &mut Vec<Command>) {
         if self.folder_dialog.is_none() {
-            self.folder_dialog = Some(FolderDialog { account, replace, over_window: false });
+            self.folder_dialog = Some(FolderDialog { target: FolderTarget::Account { account, replace }, over_window: false });
             commands.push(Command::ChooseFolder);
         }
     }
@@ -608,7 +659,10 @@ impl App {
     /// desktop has no such dialog, or the one asked for never showed. Whether one was asked for.
     fn type_folder_instead(&mut self) -> bool {
         let Some(dialog) = self.folder_dialog.take() else { return false };
-        self.type_folder(dialog.account, dialog.replace, None);
+        // Add Library has its field already.
+        if let FolderTarget::Account { account, replace } = dialog.target {
+            self.type_folder(account, replace, None);
+        }
         true
     }
 
@@ -656,9 +710,12 @@ impl App {
     pub fn browser_wait(&self) -> Option<BrowserWait> {
         if let Some(wait) = &self.list.adding {
             return Some(BrowserWait {
-                kind: BrowserSignIn::Adding,
+                kind: match wait.request.purpose {
+                    SignInPurpose::OwnDrive | SignInPurpose::OwnDriveOf(_) => BrowserSignIn::Adding,
+                    SignInPurpose::Library(_) => BrowserSignIn::Library,
+                },
                 account: None,
-                service: wait.request.service,
+                drive: DriveKind::of(wait.request.service, matches!(wait.request.purpose, SignInPurpose::Library(_))),
                 own_registration: wait.own_application(),
                 url: wait.url.clone(),
             });
@@ -668,7 +725,7 @@ impl App {
             Some(BrowserWait {
                 kind,
                 account: Some(record.path.clone()),
-                service: record.account.service,
+                drive: record.drive_kind(),
                 own_registration: kind == BrowserSignIn::Registration && record.changing_to_own_registration(),
                 url: record.sign_in_url.clone(),
             })
@@ -806,14 +863,20 @@ impl App {
                     self.list_effects(effects, &mut commands);
                 }
             }
+            // Someone signed in whose OneDrive is not here is offered first.
+            Action::AddAccount if !people_view::for_onedrive(&self.list).is_empty() => {
+                self.dialog = Some(Dialog { kind: ONEDRIVE_ACCOUNT.to_owned(), ..Dialog::default() });
+            }
             Action::AddAccount => self.choose_mode(CloudService::OneDrive, AppRegistration::default()),
             Action::AddWithOwnApplication => self.ask_registration(OWN_APPLICATION),
             Action::AddGoogleDrive => self.ask_registration(GOOGLE_DRIVE),
+            Action::AddSharePointLibrary => self.dialog = Some(Dialog { kind: LIBRARY_ACCOUNT.to_owned(), ..Dialog::default() }),
+            Action::AccountChosen { account, mode } => self.account_chosen(&account, mode, &mut commands),
             Action::AddInMode(mode) => {
                 if mode == READ_ONLY || mode == READ_WRITE {
                     match self.dialog.take() {
                         Some(Dialog { kind, service, registration: Some(registration), .. }) if kind == MODE_CHOICE => {
-                            self.add_account(service, &registration, &mode, &mut commands);
+                            self.sign_in(SignInRequest { purpose: SignInPurpose::OwnDrive, service, registration, mode }, &mut commands);
                         }
                         other => self.dialog = other,
                     }
@@ -821,13 +884,18 @@ impl App {
             }
             Action::RetrySignIn => {
                 if let Some(failed) = self.list.failed_sign_in.clone() {
-                    let request = failed.request;
-                    self.add_account(request.service, &request.registration, &request.mode, &mut commands);
+                    self.sign_in(failed.request, &mut commands);
                 }
             }
             Action::OpenUrl(url) => commands.push(Command::OpenUrl(url)),
             Action::OpenDialog(kind) => self.open_dialog(kind, &mut commands),
-            Action::CloseDialog => self.dialog = None,
+            // Escape closes a dialog whatever its Cancel says: one that waits for the answer to its Add stays for it.
+            Action::CloseDialog if self.is_adding_library() => {}
+            Action::CloseDialog => {
+                self.dialog = None;
+                let effects = self.list.give_up_library();
+                self.list_effects(effects, &mut commands);
+            }
             Action::AcceptDialog => self.accept_dialog(&mut commands),
             Action::TypeFolderInstead => {
                 if self.type_folder_instead() {
@@ -840,6 +908,7 @@ impl App {
                     match self.dialog.take() {
                         Some(dialog) if dialog.kind == OWN_APPLICATION => self.choose_mode(CloudService::OneDrive, typed),
                         Some(dialog) if dialog.kind == GOOGLE_DRIVE => self.choose_mode(CloudService::GoogleDrive, typed),
+                        Some(Dialog { kind, mode, .. }) if kind == LIBRARY_APPLICATION => self.sign_in_for_library(None, typed, mode, &mut commands),
                         Some(Dialog { kind, account: Some(path), .. }) if kind == APP_REGISTRATION || kind == GOOGLE_REGISTRATION => {
                             self.on_account(&path, &mut commands, |record| record.set_app_registration(&typed));
                         }
@@ -941,7 +1010,7 @@ impl App {
 
             Action::RefreshAccountInfo => self.on_current(&mut commands, AccountRecord::refresh_account_info),
             Action::SetTwoWay(on) => self.on_current(&mut commands, |record| record.set_mode(if on { READ_WRITE } else { READ_ONLY }, false)),
-            Action::AllowAllFiles => self.on_current(&mut commands, AccountRecord::ask_all_files_consent),
+            Action::AllowAllFiles => self.on_current(&mut commands, |record| record.ask_all_files_consent()),
             Action::SwitchToReadOnlyNow => self.on_current(&mut commands, |record| record.set_mode(READ_ONLY, true)),
             Action::KeepTwoWay => self.on_current(&mut commands, |record| record.set_mode(READ_WRITE, false)),
             Action::SetThumbnails(on) => self.on_current(&mut commands, |record| record.set_thumbnails(on)),
@@ -957,11 +1026,38 @@ impl App {
                 }
             }
             Action::RemoveIgnorePattern(pattern) => self.on_current(&mut commands, |record| record.remove_ignore_pattern(&pattern)),
+            // The drives that stop with it are named first.
+            Action::SignOut if self.current().is_some_and(|record| self.list.signed_out_with(record).next().is_some()) => {
+                self.open_dialog(SIGN_OUT.to_owned(), &mut commands);
+            }
             Action::SignOut => {
                 if let Some(path) = self.current_path() {
-                    self.notifier.sign_out_asked(&self.list, &path);
+                    self.sign_out(&path, &mut commands);
                 }
-                self.on_current(&mut commands, AccountRecord::sign_out);
+            }
+
+            Action::LibrarySearch(text) => self.on_finder(&mut commands, |finder| Some(finder.search(&text))),
+            Action::LibraryToggleSite(site) => self.on_finder(&mut commands, |finder| finder.toggle_site(&site)),
+            Action::LibraryChoose(address) => self.on_finder(&mut commands, |finder| {
+                finder.choose(&address);
+                None
+            }),
+            Action::LibraryFolderTyped(folder) => self.on_finder(&mut commands, |finder| {
+                finder.folder = folder;
+                None
+            }),
+            Action::LibraryChooseFolder => {
+                if self.list.library_finder.is_some() {
+                    self.folder_dialog = Some(FolderDialog { target: FolderTarget::Library, over_window: false });
+                    commands.push(Command::ChooseFolder);
+                }
+            }
+            Action::AddLibrary => {
+                let home = self.home.clone();
+                self.on_finder(&mut commands, |finder| {
+                    let folder = finder.folder.clone();
+                    finder.add(&folder, &home)
+                });
             }
 
             Action::SetStartAtLogin(on) => commands.push(Command::SetAutostart(on)),
@@ -1013,11 +1109,60 @@ impl App {
         self.dialog = Some(Dialog { kind: kind.to_owned(), ..Dialog::default() });
     }
 
-    /// Adding an account of `service` with `registration` in `mode`: the service's sign-in in
-    /// the browser at once, and the page that says how it ended, once the card that waits for it
-    /// is gone.
-    fn add_account(&mut self, service: CloudService, registration: &AppRegistration, mode: &str, commands: &mut Vec<Command>) {
-        let effects = self.list.add_account(service, registration, mode);
+    /// The dialog that asks who a SharePoint library or a OneDrive is added with, answered: the
+    /// sign-in, or first the app registration it is made with.
+    fn account_chosen(&mut self, account: &str, mode: String, commands: &mut Vec<Command>) {
+        if mode != READ_ONLY && mode != READ_WRITE {
+            return;
+        }
+        match self.dialog.as_ref().map(|dialog| dialog.kind.as_str()) {
+            Some(LIBRARY_ACCOUNT) => {}
+            Some(ONEDRIVE_ACCOUNT) => return self.onedrive_account_chosen(account, mode, commands),
+            _ => return,
+        }
+        match account {
+            ANOTHER_WITH_OWN_APPLICATION => self.dialog = Some(Dialog { kind: LIBRARY_APPLICATION.to_owned(), mode, ..Dialog::default() }),
+            ANOTHER_ACCOUNT => self.sign_in_for_library(None, AppRegistration::default(), mode, commands),
+            path => {
+                // One gone since the dialog opened is chosen no more: it asks again.
+                if let Some(path) = self.list.record(path).map(|record| record.path.clone()) {
+                    self.sign_in_for_library(Some(path), AppRegistration::default(), mode, commands);
+                }
+            }
+        }
+    }
+
+    /// The OneDrive of the person of `account`, or of whoever signs in, is added.
+    fn onedrive_account_chosen(&mut self, account: &str, mode: String, commands: &mut Vec<Command>) {
+        let purpose = match account {
+            ANOTHER_ACCOUNT => SignInPurpose::OwnDrive,
+            // One gone since the dialog opened is chosen no more: it asks again.
+            path => match self.list.record(path) {
+                Some(record) => SignInPurpose::OwnDriveOf(record.path.clone()),
+                None => return,
+            },
+        };
+        self.dialog = None;
+        self.sign_in(SignInRequest { purpose, service: CloudService::OneDrive, registration: AppRegistration::default(), mode }, commands);
+    }
+
+    /// The sign-in a SharePoint library is found and added with, of the person of `account` or
+    /// of whoever signs in with `registration`.
+    fn sign_in_for_library(&mut self, account: Option<OwnedObjectPath>, registration: AppRegistration, mode: String, commands: &mut Vec<Command>) {
+        self.dialog = None;
+        self.sign_in(SignInRequest { purpose: SignInPurpose::Library(account), service: CloudService::OneDrive, registration, mode }, commands);
+    }
+
+    /// Acts on the finding of a library to add, while there is one.
+    fn on_finder(&mut self, commands: &mut Vec<Command>, act: impl FnOnce(&mut LibraryFinder) -> Option<DaemonCall>) {
+        let call = self.list.library_finder.as_mut().and_then(act);
+        commands.extend(call.map(|call| Command::Call(Call::Daemon(call))));
+    }
+
+    /// The sign-in of an adding: the service's page in the browser at once, and the page that
+    /// says how it ended, once the card that waits for it is gone.
+    fn sign_in(&mut self, request: SignInRequest, commands: &mut Vec<Command>) {
+        let effects = self.list.sign_in(request);
         self.list_effects(effects, commands);
         self.show_page(SIGN_IN);
     }
@@ -1060,6 +1205,12 @@ impl App {
         self.dialog = Some(Dialog { kind, account, ..Dialog::default() });
     }
 
+    /// Signs the account at `path` out, and with it the other drives of its sign-in.
+    fn sign_out(&mut self, path: &OwnedObjectPath, commands: &mut Vec<Command>) {
+        self.notifier.sign_out_asked(&self.list, path);
+        self.on_account(path, commands, AccountRecord::sign_out);
+    }
+
     fn accept_dialog(&mut self, commands: &mut Vec<Command>) {
         let Some(dialog) = self.dialog.take() else { return };
         let Some(path) = dialog.account else { return };
@@ -1074,12 +1225,36 @@ impl App {
             // Choose Another Folder… of a folder refused: the same choice asked again.
             REFUSED_FOLDER => self.choose_folder(path, false, commands),
             REFUSED_ANOTHER_FOLDER => self.choose_folder(path, true, commands),
+            SIGN_OUT => self.sign_out(&path, commands),
             "disconnect" => {
                 let effects = self.list.remove(&path);
                 self.list_effects(effects, commands);
             }
             _ => {}
         }
+    }
+
+    /// Whether Add Library is open and waits for the answer to its Add.
+    fn is_adding_library(&self) -> bool {
+        self.list.library_finder.as_ref().is_some_and(|finder| finder.adding)
+    }
+
+    /// Add Library: the library it added, once listed, is shown with its Status; with the service
+    /// gone, its sign-in and the dialog go too.
+    fn follow_add_library(&mut self, commands: &mut Vec<Command>) {
+        if !self.dialog.as_ref().is_some_and(|dialog| dialog.kind == ADD_LIBRARY) {
+            return;
+        }
+        let Some(finder) = &self.list.library_finder else {
+            self.dialog = None;
+            return;
+        };
+        let Some(added) = finder.added.clone().filter(|added| self.list.record(added.as_str()).is_some()) else { return };
+        self.dialog = None;
+        self.list.library_finder = None;
+        let effects = self.list.select(added.as_str());
+        self.list_effects(effects, commands);
+        self.show_page(STATUS);
     }
 
     /// The account Rename is open for.
@@ -1115,7 +1290,7 @@ impl App {
     pub fn registration_check(&self, typed: &AppRegistration) -> app_registration::Check {
         let Some(dialog) = &self.dialog else { return app_registration::Check::default() };
         match dialog.kind.as_str() {
-            OWN_APPLICATION => app_registration::check(typed, None, CloudService::OneDrive),
+            OWN_APPLICATION | LIBRARY_APPLICATION => app_registration::check(typed, None, CloudService::OneDrive),
             GOOGLE_DRIVE => app_registration::check(typed, None, CloudService::GoogleDrive),
             APP_REGISTRATION | GOOGLE_REGISTRATION => match dialog.account.as_ref().and_then(|path| self.list.record(path.as_str())) {
                 Some(record) => app_registration::check(typed, Some(&record.account.registration), record.account.service),
@@ -1132,6 +1307,7 @@ impl App {
         if !window_view::shows(self.page, Presence::of(&self.list)) {
             self.show_page(self.page);
         }
+        self.follow_add_library(commands);
         let current = self.current_path();
         // An account gone: its folder awaits no answer.
         if self.folder_wait.as_ref().is_some_and(|wait| self.list.record(wait.account.as_str()).is_none()) {
@@ -1185,7 +1361,8 @@ impl App {
         if page_changed {
             // A dialog is a question about the page it was asked on, and a part brought into
             // sight belongs to the showing of the page it was asked for: another page ends both.
-            self.dialog = None;
+            // Add Library alone is about no page: it opens as the page of its sign-in goes.
+            self.dialog.take_if(|dialog| dialog.kind != ADD_LIBRARY);
             self.section.clear();
         }
         // A menu asked for on the Space page is not shown on another page or account.

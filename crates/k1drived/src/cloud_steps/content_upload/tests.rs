@@ -6,7 +6,7 @@ use k1drive_google_drive::md5_hasher::Md5Hasher;
 use k1drive_google_drive::GoogleDrive;
 use k1drive_onedrive::drive::FRAGMENT_UNIT;
 use k1drive_cloud::transfer_pool::Class;
-use k1drive_tree::{ContentVersion, ItemMemory, ItemPlace, ItemVersions, LocalItemId, CloudStep, UploadSessionRecord, UploadSessionAddress};
+use k1drive_tree::{ContentVersion, ItemMemory, ItemPlace, ItemVersions, LocalItemId, CloudStep, FolderStep, SyncStep, UploadSessionRecord, UploadSessionAddress};
 use serde_json::json;
 use wiremock::ResponseTemplate;
 
@@ -798,4 +798,96 @@ async fn a_content_the_row_no_longer_has_is_not_sent() {
     let outcome = folder.run(CloudStep::SendNewFile { item: planned, parent: StepsFolder::root(), name: "a.txt".into() }).await;
     assert_eq!(outcome, StepOutcome::NotRun(StepObstacle::ContentChanged));
     assert_eq!(folder.graph.with(|cloud| cloud.log.len()), 0);
+}
+
+/// The steps the plan has next for the rows of `folder`, whose drive is a library.
+fn next_steps(folder: &StepsFolder) -> Vec<SyncStep> {
+    let drives = crate::cloud_drives::CloudDrives::new(folder.graph.library());
+    folder.fixture.read_rows(move |items| crate::sync_plan_task::plan_input::plan_round(items, &crate::sync_plan_task::plan_input::tests::facts(), &drives)).plan.steps
+}
+
+/// A library's folder with `a.docx`, new here or changed here to `content`, which the library
+/// changes when it is sent: the file, and the step that sends it.
+async fn library_with_a_document(is_new: bool, content: &[u8]) -> (StepsFolder, LocalItemId, CloudStep) {
+    let fixture = ItemFixture::new();
+    let (item, step) = if is_new {
+        let file = fixture.make_own_file("a.docx", content);
+        (file.local_item_id, CloudStep::SendNewFile { item: fixture.versions_of(file.local_item_id), parent: StepsFolder::root(), name: "a.docx".into() })
+    } else {
+        let shown = fixture.show_cloud_file("a.docx", b"old");
+        fixture.land_copy(shown.local_item_id, b"old");
+        fixture.change_file_here(shown.local_item_id, content);
+        (shown.local_item_id, CloudStep::SendContent { item: fixture.versions_of(shown.local_item_id) })
+    };
+    let folder = StepsFolder::start_library(fixture).await;
+    (folder, item, step)
+}
+
+#[tokio::test]
+async fn a_library_that_changes_what_it_is_sent_is_taken_as_newer_and_never_sent_again() {
+    let content = two_parts();
+    for is_new in [true, false] {
+        let (folder, item, step) = library_with_a_document(is_new, &content).await;
+
+        let outcome = folder.run(step).await;
+        assert!(matches!(outcome, StepOutcome::Written { .. }), "{outcome:?}");
+
+        let kept = crate::fake_onedrive::as_library_keeps(&content);
+        assert_eq!(cloud_content(&folder, "a.docx"), Some(kept.clone()));
+        let row = folder.fixture.find_item(item).expect("the file's row");
+        let hash_of = |content: Option<&ContentVersion>| match content {
+            Some(ContentVersion::Hashed { hash: Some(hash), .. }) => hash.as_str().to_owned(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(hash_of(row.cloud.as_ref().and_then(|cloud| cloud.content.as_ref())), crate::fake_onedrive::qx(&kept));
+        assert_eq!(hash_of(row.synced_content.as_ref()), crate::fake_onedrive::qx(&content), "what is here is what was sent");
+        assert_eq!((row.local.and_then(|local| local.content), row.unsent_since), (row.synced_content, None));
+        let next = next_steps(&folder);
+        assert!(matches!(next.as_slice(), [SyncStep::Folder(FolderStep::TakeCloudContent { item: taken, .. })] if taken.local_item_id == item), "{next:?}");
+    }
+}
+
+/// A listing reads the file between the last part and the time the library is told, and is
+/// written before the commit: another item tag, the same content.
+#[tokio::test]
+async fn a_library_whose_listing_comes_before_the_commit_of_an_upload_makes_no_conflict() {
+    let content = two_parts();
+    for is_new in [true, false] {
+        let (folder, item, step) = library_with_a_document(is_new, &content).await;
+        let drive = folder.graph.library();
+        // The time is told and answered late: the listing is written meanwhile, with the item
+        // as it was before that.
+        folder.graph.with(|cloud| cloud.delay("PATCH", "items/", Duration::from_secs(2), 1));
+        let listing = async {
+            while folder.count("PATCH", "items/") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let id = folder.graph.with(|cloud| cloud.at("a.docx").expect("the file is in the cloud").id.clone());
+            let after = drive.read_item(&k1drive_tree::CloudItemId::new(id)).await.expect("the item is read");
+            folder.fixture.write_listing(vec![k1drive_tree::CloudChange::Present(k1drive_tree::CloudItemState { item_tag: Some("e-before-its-time".into()), ..after })]);
+            // The plan made now shows nothing of its own at the place, and sends nothing twice.
+            let facts = crate::sync_plan_task::plan_input::DaemonFacts { items_with_running_step: [item].into(), ..crate::sync_plan_task::plan_input::tests::facts() };
+            let planned = crate::cloud_drives::CloudDrives::new(Arc::clone(&drive));
+            let steps = folder.fixture.read_rows(move |items| crate::sync_plan_task::plan_input::plan_round(items, &facts, &planned)).plan.steps;
+            assert_eq!(steps, Vec::new(), "new: {is_new}");
+        };
+        let (outcome, ()) = tokio::join!(folder.run(step), listing);
+        assert!(matches!(outcome, StepOutcome::Written { .. }), "new: {is_new}: {outcome:?}");
+
+        let row = folder.fixture.find_item(item).expect("the file's row");
+        assert_eq!(row.cloud_item_tag.as_ref().map(|tag| tag.as_str()), Some("e-before-its-time"), "the listing came first");
+        assert_eq!(folder.fixture.list_items().len(), 2, "the root and the file");
+        let next = next_steps(&folder);
+        assert!(matches!(next.as_slice(), [SyncStep::Folder(FolderStep::TakeCloudContent { item: taken, .. })] if taken.local_item_id == item), "new: {is_new}: {next:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_library_that_keeps_a_content_as_sent_agrees_with_the_folder() {
+    let fixture = ItemFixture::new();
+    let file = fixture.make_own_file("a.txt", &bytes(1000));
+    let step = CloudStep::SendNewFile { item: fixture.versions_of(file.local_item_id), parent: StepsFolder::root(), name: "a.txt".into() };
+    let folder = StepsFolder::start_library(fixture).await;
+    assert!(matches!(folder.run(step).await, StepOutcome::Written { .. }));
+    assert_eq!(next_steps(&folder), Vec::new());
 }

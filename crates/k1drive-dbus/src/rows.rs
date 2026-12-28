@@ -25,11 +25,12 @@ pub struct Transfer {
 pub struct SharedFolder {
     /// Its full path here: the shortcut's place.
     pub path: String,
-    /// Its owner's name; empty until read.
+    /// Its owner's name; empty until read, and for a SharePoint library.
     pub owner: String,
     /// `write`, `read` or `unknown`.
     pub access: String,
-    /// `syncing`, `unreachable`, `not-granted` or `changes-not-listed`.
+    /// `syncing`, `unreachable`, `library-unreachable`, `not-granted` or `changes-not-listed`; or why
+    /// the library it is in takes no changes (`k1drive_cloud::LibraryReadOnly`).
     pub state: String,
 }
 
@@ -41,6 +42,23 @@ pub struct RemovalsToConfirm {
     pub path: String,
     /// How many files and folders of it wait.
     pub count: u32,
+}
+
+/// A SharePoint site (`Accounts.FollowedSites`, `Accounts.SearchSites`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SharePointSite {
+    /// What `Accounts.SiteLibraries` takes.
+    pub id: String,
+    pub name: String,
+    pub web_url: String,
+}
+
+/// A document library of a site (`Accounts.SiteLibraries`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SharePointLibrary {
+    pub name: String,
+    /// An address `Accounts.AddLibrary` takes.
+    pub web_url: String,
 }
 
 /// A change waiting to be uploaded (`UploadQueue.Changes`).

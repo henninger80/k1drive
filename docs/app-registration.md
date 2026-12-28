@@ -45,6 +45,11 @@ Choose **Save**.
 **API permissions → Add a permission → Microsoft Graph → Delegated permissions**. Select
 `Files.Read`, `Files.ReadWrite`, `User.Read` and `offline_access`, and choose **Add permissions**.
 
+For folders shared with a work or school account, add `Files.Read.All` and `Files.ReadWrite.All`
+too. K1Drive asks for them only when you allow it to reach every file, with **Allow Access…** or
+`k1drivectl account consent`. For SharePoint document libraries, add `Sites.Read.All` as well:
+K1Drive asks for it, with one of the others, only when you add a library. In most organizations an administrator has to approve them.
+
 If people in the organization may not consent to apps themselves, the administrator chooses
 **Grant admin consent for** the organization.
 
@@ -52,10 +57,10 @@ If people in the organization may not consent to apps themselves, the administra
 
 Copy the **Application (client) ID** from the registration's **Overview**. In K1Drive:
 
-- for a new account, choose **Add OneDrive with Own Application…** in the menu of **Add Account**,
-  or on the first page when there is no account yet;
+- for a new account, choose **OneDrive with Own Application…** in the menu of **Add Drive**,
+  or **Add OneDrive with Own Application…** on the first page when there is no account yet;
 - for an account you have, choose **Change…** beside **App registration** on its
-  **Account Settings**, and sign in again. Its folder and its files stay as they are.
+  **Drive Settings**, and sign in again. Its folder and its files stay as they are.
 
 Fill in **Application (client) ID**, and **Directory (tenant) ID** as step 1 says. From the
 command line, it is `k1drivectl account add --client-id` and

@@ -27,7 +27,7 @@
 
 use zbus::{ObjectPath, OwnedObjectPath};
 
-use crate::rows::{Change, Conflict, Event, Freed, FreedSpace, KeptBack, KeptBackFiles, KeptBackReason, NotInFolder, Transfer};
+use crate::rows::{Change, Conflict, Event, Freed, FreedSpace, KeptBack, KeptBackFiles, KeptBackReason, NotInFolder, SharePointLibrary, SharePointSite, Transfer};
 
 /// `/io/github/kartas39/K1Drive/Accounts`: the accounts of this user.
 #[zbus::proxy(
@@ -57,8 +57,39 @@ pub trait Accounts {
     /// keeps: the secret in the secret store. Refused `InvalidArgs` for a service that is not
     /// one, `onedrive`, a client ID that is not Google's, an empty secret and any other mode.
     fn sign_in_to_service(&self, service: &str, client_id: &str, client_secret: &str, mode: &str) -> zbus::Result<(u32, String)>;
+    /// Starts a sign-in for the OneDrive of the person of `account`, whose drive is a SharePoint
+    /// library, with its app registration, to be synced in `mode`: its number and the URL to open;
+    /// empty where what the person allowed already is enough. Either way it ends as
+    /// [`sign_in`](Self::sign_in)'s does. Refused as `sign_in` is, `NoAccount`, and `Failed` for an
+    /// account that is signed out.
+    fn sign_in_beside(&self, account: &ObjectPath<'_>, mode: &str) -> zbus::Result<(u32, String)>;
+    /// Starts a sign-in for a SharePoint library that is to be added, to be synced in `mode`: of
+    /// the person of `account`, with that account's app registration, or, for `/`, of whoever
+    /// signs in, with `client_id` at `tenant`. Its number and the URL to open; empty where the
+    /// account may look for libraries already: then the sign-in went through, and no
+    /// `SignInFinished` follows. Otherwise it ends as [`sign_in`](Self::sign_in)'s does, `ready`
+    /// where it went through. The sites and libraries are found and the library added with its
+    /// number, until one is added, another sign-in begins, it is cancelled, or its token's hour is
+    /// over. Refused as `sign_in` is, `InvalidArgs` for an account with a client ID or a tenant,
+    /// `NoAccount`, and `Failed` for an account that is signed out or has no libraries.
+    fn sign_in_for_library(&self, account: &ObjectPath<'_>, client_id: &str, tenant: &str, mode: &str) -> zbus::Result<(u32, String)>;
+    /// [`sign_in_for_library`](Self::sign_in_for_library) with a device code: its number, the
+    /// code, the address and how many seconds it works for; empty where none is needed.
+    fn sign_in_for_library_with_device_code(&self, account: &ObjectPath<'_>, client_id: &str, tenant: &str, mode: &str) -> zbus::Result<(u32, String, String, u32)>;
+    /// The sites the person of the sign-in `sign_in` follows, and whether there are more. Refused
+    /// `Failed` for a number that is no sign-in for a library, or one that is over.
+    fn followed_sites(&self, sign_in: u32) -> zbus::Result<(Vec<SharePointSite>, bool)>;
+    /// The sites `text` finds, and whether there are more.
+    fn search_sites(&self, sign_in: u32, text: &str) -> zbus::Result<(Vec<SharePointSite>, bool)>;
+    /// The document libraries of the site with the id `site`, and whether there are more.
+    fn site_libraries(&self, sign_in: u32, site: &str) -> zbus::Result<(Vec<SharePointLibrary>, bool)>;
+    /// Adds the library `address`, one as the browser shows it, is in, as an account with the
+    /// directory `folder` as its folder: the account's object. Refused as
+    /// [`FolderProxy::register`] refuses the folder, and `org.freedesktop.DBus.Error.InvalidArgs`
+    /// for an address in no library; the sign-in stays good for another choice then.
+    fn add_library(&self, sign_in: u32, address: &str, folder: &str) -> zbus::Result<OwnedObjectPath>;
     /// Cancels the sign-in `sign_in`: `true` when this call ended it, and `cancelled`
-    /// follows. `false` for a number that is not under way, which includes a sign-in whose
+    /// follows, except for one that was for a library and went through. `false` for a number that is not under way, which includes a sign-in whose
     /// account is being made at that moment: its own `SignInFinished` says how it ended.
     fn cancel_sign_in(&self, sign_in: u32) -> zbus::Result<bool>;
     /// Forgets the account's folder as `Folder.Unregister` does, deletes
@@ -197,7 +228,8 @@ pub trait Account {
     /// account's label, regardless of case; `InvalidArgs` otherwise.
     fn set_label(&self, label: &str) -> zbus::Result<()>;
     /// Switches the mode to `read-only` or `read-write`; the URL of the
-    /// sign-in the switch needs, empty when it needs none. Refused
+    /// sign-in the switch needs, empty when it needs none: a switch to read-write is made
+    /// by then, or `LastError` says why it is not. Refused
     /// `NotSignedIn`, or `Failed` for an account whose drive is not known and cannot be
     /// asked for now (`dbus/io.github.kartas39.K1Drive.Account.xml`).
     fn set_mode(&self, mode: &str, force: bool) -> zbus::Result<String>;
@@ -231,7 +263,6 @@ pub trait Account {
     /// code: the code, the address and how many seconds it works for, all empty and 0 where none
     /// is needed.
     fn begin_all_files_consent_with_device_code(&self) -> zbus::Result<(String, String, u32)>;
-
     /// The last element of the object path.
     #[zbus(property)]
     fn id(&self) -> zbus::Result<String>;
@@ -240,6 +271,14 @@ pub trait Account {
     /// The account's cloud drive service, `onedrive` or `google-drive`; it never changes.
     #[zbus(property)]
     fn service(&self) -> zbus::Result<String>;
+    /// The SharePoint library that is the account's drive, as (name, site, address of its page);
+    /// all empty for a drive of the person's own. It never changes.
+    #[zbus(property)]
+    fn library(&self) -> zbus::Result<(String, String, String)>;
+    /// Who the account signs in as, by the id its service gives them; empty while not known. The
+    /// accounts with the same one, service and app registration are one sign-in.
+    #[zbus(property)]
+    fn person(&self) -> zbus::Result<String>;
     /// The client ID of the account's own app registration; empty for K1Drive's.
     #[zbus(property)]
     fn client_id(&self) -> zbus::Result<String>;
@@ -259,6 +298,14 @@ pub trait Account {
     fn state(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn last_error(&self) -> zbus::Result<String>;
+    /// Why a SharePoint library that is to be read-write is read-only: `view-only`, `check-out`, `approval`,
+    /// `drafts`, `writes-not-granted`, `not-checked`, `not-said` (`k1drive_cloud::LibraryReadOnly`); empty when it is not.
+    #[zbus(property)]
+    fn library_read_only(&self) -> zbus::Result<String>;
+    /// Why two-way sync cannot be turned on for a SharePoint library, whichever mode it is in:
+    /// `view-only`, `check-out`, `approval` or `drafts`; empty when it can.
+    #[zbus(property)]
+    fn two_way_sync_ruled_out_by(&self) -> zbus::Result<String>;
     /// The user asked for read-only while changes were unsent: the account is read-write
     /// still, sends them, and switches by itself when none is left
     /// ([`set_mode`](Self::set_mode) forced switches at once; to read-write takes the wish back).

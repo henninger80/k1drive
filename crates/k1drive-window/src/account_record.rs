@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use k1drive_dbus::overall::{Reason, State};
 use k1drive_dbus::rows::{Conflict, Event, Freed, KeptBackFiles, KeptBackReason, RemovalsToConfirm, SharedFolder, Transfer};
 use k1drive_reason::{Group, Reason as UploadReason};
-use k1drive_text::CloudService;
+use k1drive_text::{CloudService, DriveKind};
 use zbus::OwnedObjectPath;
 
 use crate::account_connection::{AccountCall, AccountEvent, CallError, RemovalsAnswer, UnsentPurpose, ACTIVITY_ROWS, SYNC_INTERFACES};
@@ -72,9 +72,19 @@ pub struct AccountProperties {
     pub state: String,
     pub last_error: String,
     pub read_only_wanted: bool,
+    /// `LibraryReadOnly`: why a SharePoint library that is to be synced both ways is read-only;
+    /// empty when it is not.
+    pub library_read_only: String,
+    /// `TwoWaySyncRuledOutBy`: why two-way sync cannot be turned on, whichever mode was chosen; empty when it can.
+    pub two_way_sync_ruled_out_by: String,
     pub unsent_before_read_only: u64,
     /// `AllFilesConsent`: `not-needed`, `not-given`, `given`, or empty while not known.
     pub all_files_consent: String,
+    /// `Library`: the name, the site and the address of the SharePoint library that is the account's
+    /// drive; all empty for a drive of the person's own.
+    pub library: (String, String, String),
+    /// `Person`: who the account signs in as, kept over a sign-out; empty while not known.
+    pub person: String,
     pub display_name: String,
     pub email: String,
     pub quota_used: u64,
@@ -105,8 +115,12 @@ impl Default for AccountProperties {
             state: "signed-out".to_owned(),
             last_error: String::new(),
             read_only_wanted: false,
+            library_read_only: String::new(),
+            two_way_sync_ruled_out_by: String::new(),
             unsent_before_read_only: 0,
             all_files_consent: String::new(),
+            library: Default::default(),
+            person: String::new(),
             display_name: String::new(),
             email: String::new(),
             quota_used: 0,
@@ -409,17 +423,41 @@ impl AccountRecord {
         }
     }
 
-    /// The account's name with its service's: "Google Drive — label", as the sidebar, the
+    /// The account's drive, as texts name it.
+    pub fn drive_kind(&self) -> DriveKind {
+        DriveKind::of(self.account.service, !self.account.library.0.is_empty())
+    }
+
+    /// Whether the account's drive is a SharePoint library.
+    pub fn is_library(&self) -> bool {
+        self.drive_kind() == DriveKind::SharePoint
+    }
+
+    /// The account's name with its drive's: "Google Drive — label", as the sidebar, the
     /// pages, the tray and the places name it.
     pub fn title(&self) -> String {
-        format!("{} — {}", self.account.service.name(), self.label())
+        format!("{} — {}", self.drive_kind().name(), self.label())
+    }
+
+    /// Whether this account and `other` are one sign-in, as the service has it: the same person, with
+    /// the same app registration. A sign-out of either signs both out.
+    pub fn shares_sign_in(&self, other: &AccountRecord) -> bool {
+        let (mine, others) = (&self.account, &other.account);
+        self.path != other.path
+            && !mine.person.is_empty()
+            && (mine.person == others.person && mine.service == others.service)
+            && mine.registration.client_id.eq_ignore_ascii_case(&others.registration.client_id)
+            && mine.registration.tenant.eq_ignore_ascii_case(&others.registration.tenant)
     }
 
     /// The drive a shared folder's items are in, at its `path` here: "Ann's OneDrive", or "the
-    /// owner's OneDrive" until the owner's name is read.
+    /// cloud" until the owner's name is read, and for a SharePoint library, which has none.
     pub fn owners_drive(&self, path: &str) -> String {
         let owner = self.folder.shared_folders.iter().find(|shared| shared.path == path).map_or("", |shared| shared.owner.as_str());
-        format!("{}'s {}", if owner.is_empty() { "the owner" } else { owner }, self.account.service.name())
+        match owner {
+            "" => "the cloud".to_owned(),
+            owner => format!("{owner}'s {}", self.drive_kind().name()),
+        }
     }
 
     /// Both the account and its folder answered.
@@ -457,7 +495,7 @@ impl AccountRecord {
     }
 
     /// A change of app registration was asked for and has not ended: its answer is on its way,
-    /// or its sign-in waits. Account Settings starts no other sign-in of the account meanwhile.
+    /// or its sign-in waits. Drive Settings starts no other sign-in of the account meanwhile.
     pub fn changing_registration(&self) -> bool {
         self.changing_registration
     }
@@ -474,7 +512,7 @@ impl AccountRecord {
     }
 
     /// The consent to reach all files was asked for and has not ended: its answer is on its way,
-    /// or its sign-in waits. Account Settings starts no other sign-in of the account meanwhile.
+    /// or its sign-in waits. Drive Settings starts no other sign-in of the account meanwhile.
     pub fn asking_all_files(&self) -> bool {
         self.asking_all_files
     }
@@ -682,7 +720,7 @@ impl AccountRecord {
                 match answer {
                     Err(error) => {
                         self.end_mode_switch();
-                        self.account_error = mode_refusal_text(&mode, &error, self.account.service);
+                        self.account_error = mode_refusal_text(&mode, &error, self.drive_kind());
                         Effects::none()
                     }
                     Ok(url) => {
@@ -760,10 +798,11 @@ impl AccountRecord {
                 Ok(()) => self.register(register),
             },
             AccountEvent::Skipped(answer) => {
+                let drive = self.drive_kind();
                 match answer {
                     Ok(items) => {
                         self.skipped =
-                            items.iter().map(|item| SkippedRow { path: item.path.clone(), why: skip_reason::why(item) }).collect();
+                            items.iter().map(|item| SkippedRow { path: item.path.clone(), why: skip_reason::why(item, drive) }).collect();
                     }
                     Err(error) => self.sync_error = error,
                 }
@@ -850,7 +889,7 @@ impl AccountRecord {
                 Effects::none()
             }
             AccountEvent::SpaceRead { read, answer } => {
-                let next = self.space.answered(read, answer, &self.folder.path, &self.folder.shared_folders, self.account.quota_reading(), self.account.service);
+                let next = self.space.answered(read, answer, &self.folder.path, &self.folder.shared_folders, self.account.quota_reading(), self.drive_kind());
                 next.map_or_else(Effects::none, Effects::call)
             }
             AccountEvent::ItemMenuRead { number, answer } => {
@@ -895,16 +934,20 @@ impl AccountRecord {
         take(properties, "QuotaInRecycleBin", &mut account.quota_in_recycle_bin);
         take(properties, "QuotaInOtherServices", &mut account.quota_in_other_services);
         take(properties, "ReadOnlyWanted", &mut account.read_only_wanted);
+        take(properties, "LibraryReadOnly", &mut account.library_read_only);
+        take(properties, "TwoWaySyncRuledOutBy", &mut account.two_way_sync_ruled_out_by);
         take(properties, "UnsentBeforeReadOnly", &mut account.unsent_before_read_only);
         take(properties, "AllFilesConsent", &mut account.all_files_consent);
+        take(properties, "Library", &mut account.library);
+        take(properties, "Person", &mut account.person);
         if previous_state == SIGNING_IN && self.account.state != SIGNING_IN && !self.sign_in_url.is_empty() {
             self.sign_in_url.clear();
         }
-        // A switch to two-way ends as the command line's does: granted, or LastError saying
-        // why not, or no longer signed in.
+        // A switch to two-way ends as the command line's does: granted, also for a library that
+        // takes no changes, or LastError saying why not, or no longer signed in.
         if self.mode_sign_in_pending() {
             let refused = has(properties, "LastError") && !self.account.last_error.is_empty();
-            if self.account.mode == READ_WRITE || refused || self.account.state != SIGNED_IN {
+            if self.account.mode == READ_WRITE || !self.account.library_read_only.is_empty() || refused || self.account.state != SIGNED_IN {
                 self.mode_call += 1;
                 self.end_mode_switch();
             }
@@ -1119,7 +1162,7 @@ impl AccountRecord {
     pub fn set_mode(&mut self, mode: &str, force: bool) -> Effects {
         self.mode_call += 1;
         self.end_mode_switch();
-        // Account Settings offers no switch while a change of app registration or the consent to
+        // Drive Settings offers no switch while a change of app registration or the consent to
         // reach all files is under way: one sign-in at a time. One asked for anyway ends them
         // here, as they share the link.
         self.registration_call += 1;
@@ -1432,14 +1475,14 @@ pub fn in_seen_order(shown: &mut Vec<Transfer>, rows: Vec<Transfer>) {
     }
 }
 
-/// Why a switch of mode of an account of `service` was refused, in words.
-pub fn mode_refusal_text(mode: &str, error: &CallError, service: CloudService) -> String {
+/// Why a switch of mode of an account of `drive` was refused, in words.
+pub fn mode_refusal_text(mode: &str, error: &CallError, drive: DriveKind) -> String {
     match error.name.strip_prefix("io.github.kartas39.K1Drive.Error.") {
         Some("NotSignedIn") => "This account is not signed in. Sign in first, then turn on two-way sync.".to_owned(),
         Some("ModeNotGranted") => format!(
             "This account's sign-in does not allow K1Drive to change your files. Sign in again: turn on two-way sync once more, \
              and allow it when {} asks.",
-            service.company()
+            drive.company()
         ),
         _ => {
             let detail = if error.message.is_empty() { &error.name } else { &error.message };

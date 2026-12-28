@@ -99,7 +99,7 @@ impl AccountService {
             if let Err(e) = self.learn_drive().await {
                 // The sign-in is taken only for the account's own drive, and there would be none
                 // to compare with.
-                let (drive, name) = (super::drive_of(self.service), self.service.name());
+                let (drive, name) = (super::drive_of(self.drive_kind()), self.drive_kind().name());
                 return Err(AccountError::Failed(format!(
                     "This account's {drive} is not known yet, so its app registration cannot be changed now; try again \
                      once K1Drive has reached {name} ({e})"
@@ -117,7 +117,7 @@ impl AccountService {
             // for the start, and then ends what it started.
             let (attempt, told) = start(self.oauth_client(&registration, self.sign_in_scope(), client_secret))
                 .await
-                .map_err(|failure| AccountError::Failed(failure.said(self.service).to_string()))?;
+                .map_err(|failure| AccountError::Failed(failure.said(self.drive_kind()).to_string()))?;
             // One sign-in at a time: the one waiting for its tokens gives way to this one,
             // and a sign-in of a signed-out account leaves it signed out, as a cancel does.
             session.generation += 1;
@@ -170,7 +170,7 @@ impl AccountService {
         browser: Option<Answer>,
     ) {
         let asked = oauth.scope();
-        let SignedIn { tokens, refresh_token, identity } = match attempt::confirm(tokens, self.service, &self.endpoints, &self.http).await {
+        let SignedIn { tokens, refresh_token, identity } = match attempt::confirm(tokens, self.service, self.library.is_some(), &self.endpoints, &self.http).await {
             Ok(signed_in) => signed_in,
             Err(failure) => {
                 return self.abort_app_registration_change(generation, AppRegistrationFailure::Failed(failure), browser).await
@@ -182,7 +182,7 @@ impl AccountService {
         }
         let who = self.who();
         let refusal = match self.config.current() {
-            Some(config) => registration_change_refusal(&config, &self.id, &identity.drive, &who),
+            Some(config) => registration_change_refusal(&config, &self.id, &identity, &who),
             None => Some(AppRegistrationFailure::ConfigUnreadable),
         };
         if let Some(why) = refusal {
@@ -196,7 +196,7 @@ impl AccountService {
         let write = || {
             // The check again, and the write it allows, in one step.
             self.config.update(|config| {
-                if let Some(why) = registration_change_refusal(config, &self.id, &identity.drive, &who) {
+                if let Some(why) = registration_change_refusal(config, &self.id, &identity, &who) {
                     return Err(why);
                 }
                 let mine = config.account_mut(&self.id).expect("checked above");
@@ -227,7 +227,7 @@ impl AccountService {
         }
         // What the sign-in granted, and the drive it reached, decide the mode, said with
         // `signed-in`. Neither is on the bus by itself.
-        let facts = self.read_grant(asked, &tokens.granted(asked)).with_drive(identity.drive.as_str());
+        let facts = self.read_grant(asked, &tokens.granted(asked)).with_identity(&identity);
         self.save_token_facts(&facts);
         self.update_with_mode(|s| {
             facts.apply(s);
@@ -245,6 +245,7 @@ impl AccountService {
         }
         tracing::info!("the account {:?} signs in with another app registration now", self.id);
         self.refresh_account_info().await;
+        self.share_sign_in();
     }
 
     /// A change of registration that did not go through: `LastError` says why, and nothing
@@ -257,21 +258,21 @@ impl AccountService {
         }
         let trouble = AccountTrouble::AppRegistration(failure);
         if let Some(browser) = browser {
-            browser.say(&trouble.said(self.service).to_string());
+            browser.say(&trouble.said(self.drive_kind()).to_string());
         }
         self.state.update(|s| s.set_error(trouble));
     }
 }
 
-/// Why a change of registration whose sign-in reached `drive` is refused, if it is: the
-/// drive must be the one recorded for the account. Another organization or another Microsoft
+/// Why a change of registration whose sign-in is of `identity` is refused, if it is: it must be of
+/// the account ([`sign_in::decide_sign_in_of`]). Another organization or another Microsoft
 /// account is another cloud, which a change never makes of an account.
-fn registration_change_refusal(config: &Config, id: &AccountId, drive: &DriveId, who: &str) -> Option<AppRegistrationFailure> {
+fn registration_change_refusal(config: &Config, id: &AccountId, identity: &attempt::Identity, who: &str) -> Option<AppRegistrationFailure> {
     let Some(mine) = config.account(id) else { return Some(AppRegistrationFailure::Removed) };
-    match &mine.drive_id {
-        None => Some(AppRegistrationFailure::DriveNotKnown),
-        Some(recorded) if recorded != drive => Some(AppRegistrationFailure::OtherCloud { who: who.to_owned() }),
-        Some(_) => None,
+    match sign_in::decide_sign_in_of(mine, identity) {
+        SignInOf::NotKnown => Some(AppRegistrationFailure::DriveNotKnown),
+        SignInOf::AnotherOne => Some(AppRegistrationFailure::OtherCloud { who: who.to_owned() }),
+        SignInOf::TheAccount => None,
     }
 }
 

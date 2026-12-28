@@ -8,7 +8,9 @@
 
 With one account, no command needs to be told which. With several, add
 `--account <id, label or email>`, or set `K1DRIVE_ACCOUNT`. Without either, the command lists
-the accounts and stops. `status` and `sync status` show every account when none is named.
+the accounts and stops. SharePoint libraries beside your one OneDrive or Google Drive change nothing:
+without `--account`, or with the email they share with it, a command means that drive. Name a library
+by its label or id. `status` and `sync status` show every account when none is named.
 
 Commands that take a path in the folder find the account from the path. They refuse `--account`,
 and ignore `K1DRIVE_ACCOUNT`. So do `account list`, `account add`, `account rename`,
@@ -36,8 +38,8 @@ k1drivectl account consent                    # a work or school account: reach 
   Drive's client secret, and its data on this computer. The folder keeps the downloaded files and your own. It asks first,
   and says how many items are waiting to be sent to the cloud, if any. `--yes` skips the question.
 - `account consent` opens the browser for Microsoft's permission to reach every file a work or
-  school account can open: folders shared with it and its organization's libraries. Once it is
-  allowed, the folders shared with the account and added to its files sync. It waits, and
+  school account can open. Once it is allowed, the folders shared with the account and added to its
+  files sync. It waits, and
   nothing changes until you allow it. If Microsoft says "Need admin approval", your organization's
   administrator must approve K1Drive first; the account then syncs as before. A personal account
   and a Google Drive need none of it, and the command says so.
@@ -46,6 +48,37 @@ k1drivectl account consent                    # a work or school account: reach 
   address: open the address on any device, such as a phone, enter the code and sign in. The command
   waits until you have. `K1DRIVE_NO_BROWSER=1` keeps the sign-in page from opening in the browser
   here: the address is printed only.
+
+**SharePoint libraries** a work or school account reaches, each added as an account of its own:
+
+```
+k1drivectl library find [<text>]              # the sites you follow, or a search, with their libraries
+k1drivectl library add '<address>' ~/Marketing --mode read-only   # show a library in an empty folder
+```
+
+- A library that was added is an account like any other: `account list` shows it, named by its site
+  and its name, and every command takes it with `--account`. `account remove` stops syncing it and
+  keeps the files downloaded; the other accounts of the same person stay signed in.
+- `library add` needs `--mode`: `read-only`, or `read-write` for two-way sync. `account mode` changes
+  it later, for the library alone.
+- A library you can only view, or whose owner requires check-out or approval or hides drafts from
+  readers, is read-only whatever its mode: `status` and `account mode` say why, and
+  `account mode read-write` is refused with the reason. What was changed before waits, and is
+  uploaded once that ends.
+- A library that you added to your OneDrive with **Add shortcut to OneDrive** needs none of this: it
+  is a folder of your OneDrive's folder, as one shared with you.
+- The drives of one person sign in and out together: `login` of one signs the others in, and
+  `logout` of one signs them all out, and says which. `account remove` ends one alone.
+- SharePoint changes Word and Excel files as they are uploaded, and the folder takes SharePoint's
+  version: it is downloaded at once, unless the disk is short of space. It is then online-only until
+  it is opened.
+- `find` and `add` use the sign-in of the account chosen. The browser opens only when Microsoft has
+  not allowed K1Drive to find your organization's libraries yet, or with no account here: then you
+  sign in there. In many organizations an administrator must approve K1Drive first.
+- `--another-account` signs in someone who has no account here, and `--client-id` with `--tenant`
+  does with an app registration of your own. `--device-code` works as for `account add`.
+- The address is the one the browser shows for the library, or for a folder or a file in it. Put it
+  in quotes.
 
 **Your own app registration** ([app-registration.md](app-registration.md)):
 
@@ -110,7 +143,7 @@ k1drivectl sync restore-version <path> <version> [--yes]   # make one its conten
 ```
 
 `sync state` of a file in a folder shared with you says whose folder it is, whether you can edit
-it or only view it, and what keeps it from syncing.
+it or only view it, and what keeps it from syncing or, in a SharePoint library, from taking changes.
 
 `sync restore-version` asks first; `--yes` skips the question. The content it replaces stays
 among the file's versions, and the file here follows at the next sync. It needs two-way sync, and
@@ -134,7 +167,7 @@ last 200.
 
 ```
 k1drivectl account mode                       # read-only or read-write
-k1drivectl account mode read-write            # turn uploading on (signs in again)
+k1drivectl account mode read-write            # turn uploading on
 k1drivectl account mode read-only [--force]   # turn it off
 k1drivectl sync upload-queue [--all]          # what waits to be uploaded, and why
 k1drivectl sync not-uploaded [--all]          # what stays on this computer, and why
@@ -143,8 +176,9 @@ k1drivectl sync restore-removed <shared folder>   # bring it back here
 k1drivectl sync ignore [list | add <pattern> | remove <pattern>]
 ```
 
-- `account mode read-write` opens the browser for Microsoft's permission to change the files, and
-  waits. Nothing changes until you allow it. It also cancels a switch to read-only that waits.
+- `account mode read-write` turns uploading on at once if you allowed K1Drive to change the files
+  before. Otherwise it opens the browser for that permission, and waits: nothing changes until you
+  allow it. A Google Drive always opens the browser. It also cancels a switch to read-only that waits.
 - `account mode read-only` uploads the waiting changes first, then switches by itself. `--force`
   switches now. The waiting changes then stay here, and go up when the account is read-write
   again.
@@ -152,12 +186,12 @@ k1drivectl sync ignore [list | add <pattern> | remove <pattern>]
   each reason. `--all` shows every one.
 - `sync ignore` patterns are shell globs matched against a name, such as `*.bak`.
 
-- What you remove in a folder shared with you stays in the owner's OneDrive until you answer.
+- What you remove in a folder shared with you stays in the cloud until you answer.
   `sync status` names each such folder and how many items wait, and `sync upload-queue --all` lists
   them. `sync delete-removed` and `sync restore-removed` answer for all that waits in one folder.
 
 No other command confirms or takes back a delete. What was deleted is in OneDrive's recycle bin,
-the owner's for a folder shared with you.
+the owner's for a folder shared with you, and the site's for a SharePoint library.
 
 ## Pausing
 

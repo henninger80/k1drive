@@ -6,6 +6,9 @@
 //! An [`AccountService`] works under these locks, and takes them only in this order, outer
 //! first. Whoever holds a later one never asks for an earlier one.
 //!
+//! 0. **`Siblings`' `sharing`** (async): one sign-in given to its other drives, or one sign-out
+//!    of all of them, at a time (`neighbours`). Whoever holds it takes each account's `session`
+//!    in turn, and holds none as it asks for it.
 //! 1. **`session`** (async): one sign-in attempt, cancel, sign-out, commit or account-info
 //!    write at a time. Held across the secret store (`commit_sign_in`, `commit_read_write` and the
 //!    change of registration's commit store the refresh token under it, which can show the
@@ -44,14 +47,18 @@ pub(crate) mod attempt;
 pub mod cache;
 pub mod folder_drive;
 pub mod grant_request;
+pub(crate) mod library_rule;
 pub mod secret_file_store;
 mod mode;
+mod neighbours;
+pub use neighbours::Siblings;
 pub mod quota;
 pub mod secret;
 mod sign_in;
 pub(crate) use account_trouble::Refused;
 pub use attempt::UserCode;
-pub(crate) use sign_in::{claim_new, new_account_access, own_registration, signed_in_sentence, NewAccountAccess, NewAccountRegistration};
+pub(crate) use sign_in::{claim_new, new_account_access, own_registration, signed_in_sentence, NewAccountAccess, NewAccountRegistration, NewLibrary};
+use sign_in::SignInOf;
 pub mod state;
 mod token_facts;
 #[cfg(any(test, feature = "testing"))]
@@ -65,20 +72,20 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Mutex};
 
 use crate::account::cache::AccountInfo;
-use crate::cloud_service::{access_scopes, connect, CloudService, DriveConnection, ServiceEndpoints};
+use crate::cloud_service::{access_scopes, connect, CloudService, DriveConnection, DriveKind, ServiceEndpoints};
 use k1drive_cloud::CloudDrive;
 use crate::account::quota::Quota;
 use crate::account::account_trouble::{AccountTrouble, AppRegistrationFailure, GrantFailure, SignInFailure};
 use crate::account::grant_request::GrantRequest;
 use crate::account::attempt::{Attempt, BrowserAttempt, DeviceCodeAttempt, SignedIn};
 use crate::config::{
-    AccountConfig, AccountId, AccountPaths, AppRegistration, Config, ConfigError, ConfigStore, DriveId, Mode, WriteStanding,
+    AccountConfig, AccountId, AccountPaths, AppRegistration, Config, ConfigError, ConfigStore, DriveId, LibraryConfig, Mode, WriteStanding,
 };
 use k1drive_oauth::loopback::Answer;
 use k1drive_oauth::oauth_client::{OAuthClient, TokenResponse};
 use crate::account::secret::RefreshTokenStore;
 use crate::account::state::{AccountSnapshot, ModeNote, SignInState, StateHandle, WritesRefusal};
-use crate::cloud_service::ForService;
+use crate::cloud_service::ForDrive;
 use k1drive_oauth::token::{AuthError, TokenManager};
 use k1drive_proxy::http_client::HttpClient;
 
@@ -136,24 +143,25 @@ pub(crate) const EXPORT_NOT_ALLOWED: &str = "a read-write access token is handed
 pub(crate) const WAITING_FOR_SECRET_SERVICE: &str = "waiting for the system's wallet, where the sign-ins are kept: open the \
      wallet, or keep the secrets in files (k1drivectl settings secret-store files)";
 
-/// The drive an account of `service` has, as a sentence names it: "OneDrive drive" (a person's
-/// OneDrive, or an organization's), "Google Drive" (My Drive).
-pub(crate) fn drive_of(service: CloudService) -> &'static str {
-    match service {
-        CloudService::OneDrive => "OneDrive drive",
-        CloudService::GoogleDrive => "Google Drive",
+/// An account's drive as a sentence calls it: "OneDrive drive" (a person's OneDrive, or an
+/// organization's), "SharePoint library", "Google Drive" (My Drive).
+pub(crate) fn drive_of(drive: DriveKind) -> &'static str {
+    match drive {
+        DriveKind::OneDrive => "OneDrive drive",
+        DriveKind::SharePoint => "SharePoint library",
+        DriveKind::GoogleDrive => "Google Drive",
     }
 }
 
-/// What a switch to read-write says of an account of `service` with no drive recorded, when the
+/// What a switch to read-write says of an account with no `drive` recorded, when the
 /// service does not say which one it is either (`Account.SetMode`, refused before any sign-in), or
 /// when the record was lost by the time the sign-in ended (`LastError`): the sign-in is taken only
 /// for the account's own drive, and there is none to compare with.
-pub fn drive_not_known(service: CloudService) -> String {
+pub fn drive_not_known(drive: DriveKind) -> String {
     format!(
         "This account's {} is not known yet, so it cannot be switched to read-write now; try again once K1Drive has reached {}",
-        drive_of(service),
-        service.name()
+        drive_of(drive),
+        drive.name()
     )
 }
 
@@ -249,8 +257,13 @@ pub struct AccountService {
     /// The account's folder, as the mode switch asks it about waiting uploads. Empty until
     /// the accounts manager wires the folder up, and in tests without one.
     uploads: std::sync::Mutex<Option<Weak<dyn AccountFolder>>>,
+    /// Why the rules of the account's library could not be read when last asked, as logged; `None` when they were.
+    library_rule_failure: std::sync::Mutex<Option<String>>,
     /// The cloud service the account is of (`config.toml`'s `service`), at its addresses.
     service: CloudService,
+    /// The SharePoint document library that is the account's drive; `None` for a drive of the
+    /// person's own. It never changes.
+    library: Option<LibraryConfig>,
     endpoints: ServiceEndpoints,
     http: HttpClient,
     /// What the account's folder opens its drive with, on the account's tokens.
@@ -282,8 +295,10 @@ struct SignInAttempt {
 
 impl AccountService {
     /// Account `id` of `config`, with its files at `paths` and its refresh token in
-    /// `secrets`, connecting through the service's `http`. Its label, mode and app
-    /// registration are what `config.toml` says now.
+    /// `secrets`, connecting through the service's `http`, on the transfer pool and the
+    /// reachability of `neighbour`, the connection of another account of its sign-in, where there
+    /// is one ([`Siblings::find_connection_beside`]). Its label, mode and app registration are what
+    /// `config.toml` says now.
     pub fn new(
         config: Arc<ConfigStore>,
         id: &AccountId,
@@ -292,21 +307,34 @@ impl AccountService {
         secrets: Arc<dyn RefreshTokenStore>,
         sign_in_timeout: Duration,
         http: &HttpClient,
+        neighbour: Option<&DriveConnection>,
     ) -> Arc<Self> {
         let label = config.account(id).map(|a| a.label).unwrap_or_default();
         // From its entry in `config.toml`, and given to its folder (`FolderDrive::span`).
         let span = k1drive_logging::account_span(&label);
         let registration = config.app_registration(id);
-        let service = config.account(id).map(|a| a.service).unwrap_or_default();
+        let entry = config.account(id);
+        let service = entry.as_ref().map(|a| a.service).unwrap_or_default();
+        let person = entry.as_ref().map(|a| a.person.clone()).unwrap_or_default();
+        let (library, library_drive) = entry.and_then(|a| Some((a.library?, a.drive_id))).unzip();
         // Read-only until startup has read what the last token was valid for.
         let state = StateHandle::new(AccountSnapshot {
             registration: registration.clone(),
             label,
-            service,
+            drive: DriveKind::of(service, library.is_some()),
+            person,
             ..AccountSnapshot::default()
         });
-        let tokens = Arc::new(TokenManager::new(secrets.clone(), state.clone(), access_scopes(service)));
+        let tokens = Arc::new(TokenManager::new(secrets.clone(), state.clone(), access_scopes(service, library.is_some())));
         let connection = connect(service, &endpoints, Arc::clone(&tokens) as Arc<dyn k1drive_oauth::token::TokenSource>, http);
+        let connection = match library_drive.flatten() {
+            Some(drive) => connection.for_library(drive),
+            None => connection,
+        };
+        let connection = match neighbour {
+            Some(neighbour) => connection.sharing(neighbour),
+            None => connection,
+        };
         let drive = connection.open_alone();
         let cache_lock = Arc::new(std::sync::Mutex::new(()));
         let quota = Quota::new(state.clone(), Some(keep_quota(paths.account_cache.clone(), Arc::clone(&cache_lock))));
@@ -320,7 +348,9 @@ impl AccountService {
             cache_lock,
             quota,
             uploads: std::sync::Mutex::new(None),
+            library_rule_failure: std::sync::Mutex::new(None),
             service,
+            library,
             endpoints,
             http: http.clone(),
             connection,
@@ -398,6 +428,18 @@ impl AccountService {
         self.service
     }
 
+    /// The account's drive, as texts name it. It never changes.
+    #[tracing::instrument(parent = &self.span, target = "k1drive_account", level = "error", skip_all)]
+    pub fn drive_kind(&self) -> DriveKind {
+        DriveKind::of(self.service, self.library.is_some())
+    }
+
+    /// The SharePoint document library that is the account's drive, if one is.
+    #[tracing::instrument(parent = &self.span, target = "k1drive_account", level = "error", skip_all)]
+    pub fn library(&self) -> Option<&LibraryConfig> {
+        self.library.as_ref()
+    }
+
     /// Access tokens for the cloud's callers.
     #[tracing::instrument(parent = &self.span, target = "k1drive_account", level = "error", skip_all)]
     pub fn tokens(&self) -> &Arc<TokenManager> {
@@ -414,7 +456,11 @@ impl AccountService {
     /// A drive on `token` alone, which the token manager does not renew: for the questions of
     /// which drive a token the account holds reaches.
     fn drive_of_token(&self, token: &str) -> Arc<dyn CloudDrive> {
-        connect(self.service, &self.endpoints, Arc::new(k1drive_oauth::token::StaticToken::new(token.to_owned())), &self.http).open_alone()
+        let connection = connect(self.service, &self.endpoints, Arc::new(k1drive_oauth::token::StaticToken::new(token.to_owned())), &self.http);
+        match self.library.as_ref().and_then(|_| self.config.account(&self.id)?.drive_id) {
+            Some(library) => connection.for_library(library).open_alone(),
+            None => connection.open_alone(),
+        }
     }
 
     /// A client of `registration` asking for `scope`, with the registration's
@@ -451,9 +497,10 @@ impl AccountService {
         }
     }
 
-    /// What the account asks for in each mode, and how a granted scope reads: its service's.
+    /// What the account asks for in each mode, and how a granted scope reads: its service's, or a
+    /// library's.
     fn scopes(&self) -> &'static k1drive_oauth::access_scopes::AccessScopes {
-        access_scopes(self.service)
+        access_scopes(self.service, self.library.is_some())
     }
 
     /// Works out the mode the account runs in and the consent to reach all files for that mode
@@ -461,15 +508,19 @@ impl AccountService {
     /// an account runs read-only against `config.toml` — or holds more than it asked for — and
     /// makes every refresh ask for that mode's scope, with the wider permission where the grant
     /// has the consent. A read-write account whose token lost `Files.ReadWrite` asks for
-    /// `Files.Read`: a subset of what it was granted, which Microsoft never refuses, where asking
-    /// for more than the grant would fail as `invalid_grant` and sign the account out. Read-write
-    /// needs all of:
+    /// `Files.Read`: more than the grant would be refused. A library that takes no changes keeps asking to
+    /// change files, though nothing is sent: so that it is read-write again, with no new sign-in,
+    /// once its owner lifts the rule.
+    /// A permission withdrawn since is given up in the same way: the token manager says what is
+    /// granted instead (`TokenManager`'s `narrow_scope`). Read-write needs all of:
     ///
     /// - `config.toml` saying read-write;
     /// - a drive recorded for the account, as the file says now;
     /// - the drive the account's token was last seen to reach being that very drive (a
-    ///   recorded drive is never trusted on its own);
-    /// - its last token carrying `Files.ReadWrite`.
+    ///   recorded drive is never trusted on its own), but for a SharePoint library, which every
+    ///   request names by its id;
+    /// - its last token carrying `Files.ReadWrite`;
+    /// - a SharePoint library taking changes (`crate::account::library_rule`).
     ///
     /// Which of them fails is [`decide_writes_refusal`](mode::decide_writes_refusal)'s to say, the one rule of it: said in
     /// `LastError` while the account is signed in, and published as
@@ -499,17 +550,25 @@ impl AccountService {
         let is_read_only_wanted = self.config.account(&self.id).is_some_and(|a| a.read_only_wanted);
         let configured = standing.as_ref().map_or(Mode::ReadOnly, |standing| standing.mode);
         let scopes = self.scopes();
+        // A person's every token says all they ever allowed: while another drive of the sign-in
+        // is read-write, that this one's can write is as it should be, and nothing to say.
+        let writes_beside = self.config.snapshot().find_neighbours(&self.id).iter().any(|a| a.mode == Mode::ReadWrite);
         self.state.update(|s| {
             change(s);
-            let refusal = mode::decide_writes_refusal(standing.as_ref(), &s.granted_scopes, &s.live_drive);
+            if standing.as_ref().is_some_and(|standing| standing.mode == Mode::ReadOnly) {
+                s.library_rule = k1drive_cloud::library_rule_while_read_only(s.library_rule);
+            }
+            let refusal = mode::decide_writes_refusal(standing.as_ref(), &s.granted_scopes, &s.live_drive, s.library_rule);
             s.mode = if configured == Mode::ReadWrite && refusal.is_none() { Mode::ReadWrite } else { Mode::ReadOnly };
             s.writes_refusal = refusal.clone();
             let signed_in = s.state == SignInState::SignedIn;
             let why = match refusal {
                 _ if !signed_in || s.waiting_sign_in.is_some() => None,
-                _ if !s.wider_grant.is_empty() => Some(ModeNote::WiderGrant(s.wider_grant.clone())),
+                _ if !s.wider_grant.is_empty() && !writes_beside => Some(ModeNote::WiderGrant(s.wider_grant.clone())),
                 // Said only of an account the file said was read-write when it could last be read.
                 Some(WritesRefusal::ConfigUnreadable) if !was_read_write => None,
+                // A state of the library, no error: `Account.LibraryReadOnly` says it.
+                Some(WritesRefusal::Library(_)) => None,
                 refusal => refusal.map(ModeNote::WritesRefused),
             };
             // The wish for read-only is said while it stands and the account is read-write: its count is left as it is
@@ -522,12 +581,14 @@ impl AccountService {
             // (`read_grant`) keeps the consent that answer names, though its token is used to
             // read only.
             let held = if s.wider_grant.is_empty() { &s.granted_scopes } else { &s.wider_grant };
-            s.all_files_consent = all_files_consent::decide_all_files_consent(scopes, s.account_kind, s.mode, held);
+            s.all_files_consent = all_files_consent::decide_all_files_consent(scopes, s.account_kind, asked_mode(s), held);
         });
         // The consent to reach all files is asked only where the grant has it: never more than
         // was granted.
         let now = self.state.get();
-        self.tokens.set_scope(scopes.for_grant(now.mode == Mode::ReadWrite, now.all_files_consent == all_files_consent::AllFilesConsent::Given));
+        let given = now.all_files_consent == all_files_consent::AllFilesConsent::Given;
+        let held = if now.wider_grant.is_empty() { &now.granted_scopes } else { &now.wider_grant };
+        self.tokens.set_scope(scopes.for_grant(asked_mode(&now) == Mode::ReadWrite, given, held), now.mode == Mode::ReadWrite);
     }
 
     /// The sign-in `generation` (`AccountSnapshot::waiting_sign_in`) has ended, whichever way: the mode's
@@ -672,6 +733,9 @@ impl AccountService {
                         // And the drive the token reached, which must be the one
                         // config.toml records.
                         s.live_drive = info.drive_id.clone();
+                        // And what its library was last known to take: it stands until the first
+                        // cycle of the folder asks again, before anything is sent.
+                        s.library_rule = k1drive_cloud::library_rule_from_kept(&info.library_rule);
                         // And its kind, which decides whether the consent to reach all files
                         // is asked at the first refresh.
                         s.account_kind = k1drive_cloud::AccountKind::parse(&info.account_kind);
@@ -712,32 +776,12 @@ impl AccountService {
     }
 }
 
-/// The accounts of one daemon, as the identity guard sees them: a sign-in
-/// compares its drive with every other account's.
-#[derive(Default)]
-pub struct Siblings(std::sync::Mutex<Vec<Weak<AccountService>>>);
-
-impl Siblings {
-    /// Every one of them the guard cannot tell apart from a drive, by id
-    /// ([`sign_in::settle`]): for a sign-in that belongs to none of them (`Accounts.SignIn`).
-    pub async fn settle(&self) -> Vec<AccountId> {
-        let all = crate::panic::lock(&self.0).iter().filter_map(Weak::upgrade).collect();
-        sign_in::settle(all).await
-    }
-
-    /// `account` is one of them from now on.
-    pub fn add(self: &Arc<Self>, account: &Arc<AccountService>) {
-        crate::panic::lock(&self.0).push(Arc::downgrade(account));
-        *crate::panic::lock(&account.siblings) = Some(Arc::clone(self));
-    }
-
-    /// Account `id` is not one of them any more.
-    pub fn remove(&self, id: &AccountId) {
-        crate::panic::lock(&self.0).retain(|a| a.upgrade().is_some_and(|a| a.id != *id));
-    }
-
-    fn others(&self, id: &AccountId) -> Vec<Arc<AccountService>> {
-        crate::panic::lock(&self.0).iter().filter_map(Weak::upgrade).filter(|a| a.id != *id).collect()
+/// The mode whose tokens the account of `s` asks for: its own, but read-write for a library whose
+/// rules alone keep it read-only.
+fn asked_mode(s: &AccountSnapshot) -> Mode {
+    match &s.writes_refusal {
+        Some(WritesRefusal::Library(_)) => Mode::ReadWrite,
+        _ => s.mode,
     }
 }
 

@@ -22,6 +22,7 @@ use crate::drive_account::{CloudIdentity, Quota};
 use crate::item_access::ItemShare;
 use crate::item_extras::{FileRevision, PushChannel, RestoreGate, RevisionId, RevisionRestore, Thumbnail, ThumbnailSize};
 use crate::item_write::{ItemMove, UploadPartAnswer, UploadSession, UploadTarget, WriteKind, WritePrecondition};
+use crate::library_rule::{LibraryReadOnly, LibraryRuleUnread};
 use crate::name_refusal::NameRefusal;
 use crate::upload_part::UploadPart;
 
@@ -30,8 +31,9 @@ use crate::upload_part::UploadPart;
 pub trait CloudDrive: Send + Sync {
     /// What the service declares.
     fn capabilities(&self) -> &CloudCapabilities;
-    /// Why the service would refuse `name`, before a request is spent on it.
-    fn refuse_name(&self, name: &OsStr) -> Option<NameRefusal>;
+    /// Why the service would refuse `name`, before a request is spent on it. `is_in_root` for
+    /// the name of an item of the drive's root.
+    fn refuse_name(&self, name: &OsStr, is_in_root: bool) -> Option<NameRefusal>;
     /// A hasher of the service's hash kind, for bytes from the content's start.
     fn content_hasher(&self) -> Box<dyn ContentHasher>;
     /// A hasher of the part of a content that begins at `offset`, to be combined with the
@@ -47,6 +49,12 @@ pub trait CloudDrive: Send + Sync {
     /// The drive the token reaches, alone: one request, which each listing cycle asks.
     async fn read_drive_id(&self) -> Result<DriveId, CloudError>;
     async fn read_quota(&self) -> Result<Quota, CloudError>;
+    /// Why `_folder` of the drive, a SharePoint library, is not to be written to, by the person's
+    /// rights in it and the rules of the library's owner; `None` is the whole library.
+    /// `None` when it takes changes, as a drive that is no library always does.
+    async fn read_library_rule(&self, _folder: Option<&CloudItemId>) -> Result<Option<LibraryReadOnly>, LibraryRuleUnread> {
+        Ok(None)
+    }
 
     // The change feed, and single items.
     async fn read_changes(&self, from: &ChangeFeedFrom) -> Result<ChangePage, CloudError>;

@@ -5,7 +5,7 @@ use zbus::ObjectPath;
 use zbus::{interface, Connection};
 
 use crate::account::{AccountService, UserCode};
-use crate::account::state::AccountSnapshot;
+use crate::account::state::{AccountSnapshot, WritesRefusal};
 use crate::dbus::fault::Result;
 use crate::dbus::properties::{emit, find_changed};
 #[cfg(feature = "dev-tools")]
@@ -13,7 +13,7 @@ use crate::dbus::token_export::TokenExport;
 
 /// A sign-in with a device code as the bus answers it: the code, where to enter it and how many
 /// seconds it works for; empty strings and 0 when no sign-in was started.
-fn told(code: Option<UserCode>) -> (String, String, u32) {
+pub(crate) fn told(code: Option<UserCode>) -> (String, String, u32) {
     code.map_or_else(Default::default, |code| (code.code, code.verification_uri, code.expires_in))
 }
 
@@ -46,7 +46,7 @@ impl Account {
     }
 
     async fn sign_out(&self) -> Result<()> {
-        Ok(self.service.sign_out().await?)
+        Ok(self.service.sign_out_everywhere().await?)
     }
 
     async fn refresh_info(&self) {
@@ -60,7 +60,7 @@ impl Account {
     }
 
     /// Switches the account's mode; the URL of the sign-in the switch
-    /// needs, empty when it needs none.
+    /// needs, empty when it needs none: then the switch is made already.
     #[zbus(out_args("sign_in_url"))]
     async fn set_mode(&self, mode: &str, force: bool) -> Result<String> {
         Ok(self.service.set_mode(mode, force).await?)
@@ -124,6 +124,13 @@ impl Account {
         self.service.service().as_str().to_owned()
     }
 
+    /// The SharePoint library that is the account's drive, as (name, site, address of its page);
+    /// all empty for a drive of the person's own.
+    #[zbus(property)]
+    async fn library(&self) -> (String, String, String) {
+        self.service.library().map(|library| (library.name.clone(), library.site.clone(), library.web_url.clone())).unwrap_or_default()
+    }
+
     /// The client ID of the account's own app registration; empty for k1drive's.
     #[zbus(property)]
     async fn client_id(&self) -> String {
@@ -155,6 +162,18 @@ impl Account {
         STATE.read_from(&self.service.state().get())
     }
 
+    /// Why a SharePoint library that is to be read-write is read-only; empty when it is not.
+    #[zbus(property)]
+    async fn library_read_only(&self) -> String {
+        LIBRARY_READ_ONLY.read_from(&self.service.state().get())
+    }
+
+    /// Why two-way sync cannot be turned on for a SharePoint library; empty when it can.
+    #[zbus(property)]
+    async fn two_way_sync_ruled_out_by(&self) -> String {
+        TWO_WAY_SYNC_RULED_OUT_BY.read_from(&self.service.state().get())
+    }
+
     #[zbus(property)]
     async fn last_error(&self) -> String {
         LAST_ERROR.read_from(&self.service.state().get())
@@ -178,6 +197,14 @@ impl Account {
     #[zbus(property)]
     async fn all_files_consent(&self) -> String {
         ALL_FILES_CONSENT.read_from(&self.service.state().get())
+    }
+
+    /// Who the account signs in as, by the id its service gives them; empty while not known, and
+    /// kept over a sign-out. The accounts with the same one, service and app registration are one
+    /// sign-in: `SignOut` of one signs them all out.
+    #[zbus(property)]
+    async fn person(&self) -> String {
+        PERSON.read_from(&self.service.state().get())
     }
 
     #[zbus(property)]
@@ -280,6 +307,12 @@ crate::dbus::properties::properties! {
     /// `read-only` or `read-write`, as the account runs now (`AccountService::recompute_mode`).
     MODE: String = ACCOUNT, "Mode", |s| s.mode.as_str().to_owned();
     STATE: String = ACCOUNT, "State", |s| s.state.as_str().to_owned();
+    /// `view-only`, `check-out`, `approval`, `drafts`, `writes-not-granted`, `not-checked` or `not-said` (`k1drive_cloud::LibraryReadOnly`).
+    LIBRARY_READ_ONLY: String = ACCOUNT, "LibraryReadOnly", |s| {
+        s.writes_refusal.as_ref().and_then(WritesRefusal::of_library).map_or("", k1drive_cloud::LibraryReadOnly::as_str).to_owned()
+    };
+    /// `view-only`, `check-out`, `approval` or `drafts`, whichever mode was chosen (`AccountSnapshot::find_what_rules_out_two_way_sync`).
+    TWO_WAY_SYNC_RULED_OUT_BY: String = ACCOUNT, "TwoWaySyncRuledOutBy", |s| s.find_what_rules_out_two_way_sync().map_or("", k1drive_cloud::LibraryReadOnly::as_str).to_owned();
     LAST_ERROR: String = ACCOUNT, "LastError", |s| s.published_error();
     /// A wish for read-only waits for what is unsent (`SetMode`).
     READ_ONLY_WANTED: bool = ACCOUNT, "ReadOnlyWanted", |s| s.read_only_wish.is_some();
@@ -287,6 +320,7 @@ crate::dbus::properties::properties! {
     UNSENT_BEFORE_READ_ONLY: u64 = ACCOUNT, "UnsentBeforeReadOnly", |s| s.read_only_wish.map_or(0, |wish| wish.unsent);
     /// Where the consent to reach all files stands (`AccountService::update_with_mode`).
     ALL_FILES_CONSENT: String = ACCOUNT, "AllFilesConsent", |s| s.all_files_consent.as_str().to_owned();
+    PERSON: String = ACCOUNT, "Person", |s| s.person.clone();
     DISPLAY_NAME: String = ACCOUNT, "DisplayName", |s| s.display_name.clone();
     EMAIL: String = ACCOUNT, "Email", |s| s.email.clone();
     QUOTA_USED: u64 = ACCOUNT, "QuotaUsed", |s| s.quota.used;

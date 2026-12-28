@@ -18,6 +18,7 @@ static SCOPES: AccessScopes = AccessScopes {
     read_only: "Files.Read User.Read offline_access",
     read_write: "Files.ReadWrite User.Read offline_access",
     grants_writes: |scope| scope.split_whitespace().any(|p| p.eq_ignore_ascii_case("Files.ReadWrite")),
+    grants_reads: |scope| scope.split_whitespace().any(|p| p.eq_ignore_ascii_case("Files.Read") || p.eq_ignore_ascii_case("Files.ReadWrite")),
     is_read_only: |scope| !scope.to_ascii_lowercase().contains("write"),
     all_files: None,
 };
@@ -196,7 +197,7 @@ async fn a_token_asked_for_under_another_scope_is_refreshed_down() {
 /// that asks for `Files.Read` only, and the account's own token stays cached as it
 /// was; a read-only token is handed out as is.
 #[tokio::test]
-async fn the_read_only_token_is_a_subset_refresh_when_the_account_can_write() {
+async fn the_read_only_token_is_a_refresh_of_its_own_when_the_account_can_write() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/common/oauth2/v2.0/token"))
@@ -218,7 +219,7 @@ async fn the_read_only_token_is_a_subset_refresh_when_the_account_can_write() {
     assert_eq!(tokens.read_only_token().await.unwrap(), "AT-READ", "no refresh for a read-only token");
 }
 
-/// Microsoft answering the subset refresh with a token that can write: refused.
+/// Microsoft answering that refresh with a token that can write: refused.
 #[tokio::test]
 async fn a_read_only_token_that_can_write_is_refused() {
     let server = MockServer::start().await;
@@ -236,7 +237,8 @@ fn scoped(access: &str, scope: &str) -> TokenResponse {
 fn read_write_manager(server: &MockServer, store: Arc<RefreshTokenMemoryStore>) -> (TokenManager, StateHandle) {
     let (tokens, state) = manager(server, store);
     let oauth = tokens.oauth.lock().unwrap().clone().unwrap();
-    tokens.set_oauth(Some(oauth.with_scope(SCOPES.read_write)));
+    tokens.set_oauth(Some(oauth));
+    tokens.set_scope(SCOPES.read_write, true);
     (tokens, state)
 }
 
@@ -314,6 +316,94 @@ async fn invalid_grant_signs_out() {
     let s = state.get();
     assert_eq!(s.state, SignInState::SignedOut);
     assert_eq!(s.last_error, SESSION_EXPIRED);
+}
+
+/// Microsoft's refusal of a scope that is not allowed, for a refresh that asks for `scope`.
+async fn mock_not_allowed(server: &MockServer, scope: &str, expect: u64) {
+    Mock::given(method("POST"))
+        .and(path("/common/oauth2/v2.0/token"))
+        .and(body_string_contains(format!("scope={scope}+")))
+        .respond_with(ResponseTemplate::new(400).set_body_json(
+            json!({"error": "invalid_grant", "suberror": "consent_required", "error_codes": [65001], "error_description": "AADSTS65001"}),
+        ))
+        .expect(expect)
+        .mount(server)
+        .await;
+}
+
+/// Writing is not allowed any more: the account is told, asks to read, and stays signed in with
+/// its refresh token.
+#[tokio::test]
+async fn a_scope_no_longer_allowed_is_given_up_and_the_narrower_one_asked() {
+    let server = MockServer::start().await;
+    mock_not_allowed(&server, "Files.ReadWrite", 1).await;
+    read_only_refresh(Duration::ZERO).expect(1).mount(&server).await;
+    let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+    let (tokens, state) = read_write_manager(&server, store.clone());
+    let tokens = Arc::new(tokens);
+    let (told, me) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::downgrade(&tokens));
+    let heard = Arc::clone(&told);
+    // As the daemon does: the next refresh asks for what is granted.
+    tokens.set_on_granted(Arc::new(move |asked, granted: &str| {
+        heard.lock().unwrap().push((asked, granted.to_owned()));
+        if !(SCOPES.grants_writes)(granted) {
+            me.upgrade().unwrap().set_scope(SCOPES.read_only, false);
+        }
+    }));
+    assert_eq!(tokens.access_token().await.unwrap(), "AT-RO");
+    assert_eq!(told.lock().unwrap()[0], (SCOPES.read_write, SCOPES.read_only.to_owned()));
+    assert_eq!(state.get().state, SignInState::SignedIn);
+    assert!(store.current().is_some());
+}
+
+/// Not even reading is allowed any more: signed out, saying so, and the refresh token is kept.
+#[tokio::test]
+async fn an_account_whose_access_was_withdrawn_is_signed_out_and_keeps_its_refresh_token() {
+    let server = MockServer::start().await;
+    mock_not_allowed(&server, "Files.Read", 1).await;
+    mock_not_allowed(&server, "Files.ReadWrite", 1).await;
+    let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+    let (tokens, state) = manager(&server, store.clone());
+    assert_eq!(tokens.access_token().await, Err(AuthError::SignedOut));
+    let s = state.get();
+    assert_eq!((s.state, s.last_error.as_str()), (SignInState::SignedOut, ACCESS_WITHDRAWN));
+    assert_eq!(store.current().as_deref(), Some("RT0"));
+}
+
+/// A read-only account that allowed changing files alone reads with that, and gives another drive a
+/// sign-in with it. Its token can write, so it is no read-only one to hand out.
+#[tokio::test]
+async fn an_account_that_allowed_only_changing_files_reads_with_that() {
+    let server = MockServer::start().await;
+    mock_not_allowed(&server, "Files.Read", 3).await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("scope=Files.ReadWrite+"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "AT-RW", "expires_in": 3600, "refresh_token": "RT1", "scope": SCOPES.read_write
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+    let (tokens, state) = manager(&server, store.clone());
+    assert_eq!(tokens.access_token().await.unwrap(), "AT-RW");
+    assert_eq!(tokens.access_token().await.unwrap(), "AT-RW", "kept while it is fresh");
+    let given = tokens.sign_in_for_another().await.unwrap();
+    assert_eq!((given.refresh_token.as_deref(), given.scope.as_deref()), (Some("RT1"), Some(SCOPES.read_write)));
+    assert!(matches!(tokens.read_only_token().await, Err(AuthError::Transient(_))));
+    assert_eq!((state.get().state, state.get().last_error.as_str()), (SignInState::SignedIn, ""));
+}
+
+/// The read-only token of an account that writes, refused, takes nothing from the account.
+#[tokio::test]
+async fn a_read_only_token_that_is_not_allowed_leaves_the_account_as_it_is() {
+    let server = MockServer::start().await;
+    mock_not_allowed(&server, "Files.Read", 1).await;
+    let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+    let (tokens, state) = read_write_manager(&server, store.clone());
+    assert!(matches!(tokens.read_only_token().await, Err(AuthError::Transient(_))));
+    assert_eq!(state.get().state, SignInState::SignedIn);
+    assert_eq!(store.current().as_deref(), Some("RT0"));
 }
 
 /// A token endpoint that does not answer: told apart from a server error, and the session kept.
@@ -558,9 +648,159 @@ async fn set_scope_keeps_the_client() {
     let server = MockServer::start().await;
     let (tokens, _) = manager(&server, Arc::new(RefreshTokenMemoryStore::with_token("RT0")));
     tokens.set_oauth(Some(client(&server, "consumers", "cid")));
-    tokens.set_scope(SCOPES.read_write);
+    tokens.set_scope(SCOPES.read_write, true);
     let oauth = tokens.oauth.lock().unwrap().clone().unwrap();
     assert_eq!(oauth.scope(), SCOPES.read_write);
     let pkce = crate::pkce::Pkce::from_verifier("v".into());
     assert!(oauth.authorize_url("http://localhost:1", &pkce, "s").path().starts_with("/consumers/"));
+}
+
+/// The answer to a refresh for `scope`, `expect` times.
+async fn mock_site_refresh(server: &MockServer, host: &str, status: u16, body: serde_json::Value, expect: u64) {
+    let scope: String = url::form_urlencoded::byte_serialize(format!("https://{host}/.default").as_bytes()).collect();
+    Mock::given(method("POST"))
+        .and(path("/common/oauth2/v2.0/token"))
+        .and(body_string_contains(format!("scope={scope}")))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .expect(expect)
+        .mount(server)
+        .await;
+}
+
+fn site_answer(access: &str) -> serde_json::Value {
+    json!({ "access_token": access, "expires_in": 3600, "refresh_token": "RT1", "scope": "https://a.sharepoint.com/AllSites.Write https://a.sharepoint.com/Files.ReadWrite.All" })
+}
+
+#[tokio::test]
+async fn a_sites_token_is_its_hosts_own_and_says_nothing_of_the_accounts_grant() {
+    let server = MockServer::start().await;
+    mock_site_refresh(&server, "a.sharepoint.com", 200, site_answer("SITE-A"), 1).await;
+    mock_site_refresh(&server, "b.sharepoint.com", 200, site_answer("SITE-B"), 1).await;
+    let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+    let (tokens, _) = read_write_manager(&server, Arc::clone(&store));
+    tokens.seed(&response("GRAPH", 3600)).await;
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = Arc::clone(&told);
+    tokens.set_on_granted(Arc::new(move |_, _| hook.store(true, std::sync::atomic::Ordering::SeqCst)));
+
+    let (one, two) = tokio::join!(tokens.site_token("a.sharepoint.com", SiteAccess::Write), tokens.site_token("a.sharepoint.com", SiteAccess::Read));
+    assert_eq!((one.unwrap().as_str(), two.unwrap().as_str()), ("SITE-A", "SITE-A"), "one refresh for both");
+    assert_eq!(tokens.site_token("b.sharepoint.com", SiteAccess::Read).await.unwrap(), "SITE-B");
+    let scope = tokens.site_token_scope("a.sharepoint.com").await.unwrap();
+    assert!(scope.ends_with("a.sharepoint.com/Files.ReadWrite.All"), "of the token there is, with no refresh: {scope}");
+    assert_eq!(store.current().as_deref(), Some("RT1"), "the rotated refresh token is stored");
+    assert!(!told.load(std::sync::atomic::Ordering::SeqCst), "the grant is Graph's to say");
+    assert_eq!(tokens.access_token().await.unwrap(), "GRAPH");
+}
+
+#[tokio::test]
+async fn a_host_that_gives_no_token_signs_nobody_out() {
+    for refusal in [json!({ "error": "invalid_grant", "error_description": "AADSTS65001" }), json!({ "error": "invalid_resource", "error_description": "AADSTS500011" })] {
+        let server = MockServer::start().await;
+        mock_site_refresh(&server, "other.sharepoint.com", 400, refusal, 1).await;
+        let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+        let (tokens, state) = read_write_manager(&server, Arc::clone(&store));
+        tokens.seed(&response("GRAPH", 3600)).await;
+        let error = tokens.site_token("other.sharepoint.com", SiteAccess::Read).await.unwrap_err();
+        assert!(matches!(&error, AuthError::Transient(message) if message.contains("other.sharepoint.com") && message.contains("AADSTS")), "{error:?}");
+        assert_eq!((state.get().state, state.get().last_error.as_str()), (SignInState::SignedIn, ""));
+        assert_eq!(store.current().as_deref(), Some("RT0"));
+        assert_eq!(tokens.access_token().await.unwrap(), "GRAPH");
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_account_gets_a_sites_token_to_read_with_alone() {
+    let server = MockServer::start().await;
+    mock_site_refresh(&server, "a.sharepoint.com", 200, site_answer("SITE"), 2).await;
+    let (tokens, _) = read_write_manager(&server, Arc::new(RefreshTokenMemoryStore::with_token("RT0")));
+    assert_eq!(tokens.site_token("a.sharepoint.com", SiteAccess::Write).await.unwrap(), "SITE");
+
+    // The mode says it, not the scope: a read-only account may have been granted no other.
+    tokens.set_scope(SCOPES.read_write, false);
+    assert!(tokens.site_token("a.sharepoint.com", SiteAccess::Write).await.is_err(), "the token kept from before does not write");
+    tokens.set_scope(SCOPES.read_only, false);
+    assert!(tokens.site_token("a.sharepoint.com", SiteAccess::Write).await.is_err());
+    assert_eq!(tokens.site_token("a.sharepoint.com", SiteAccess::Read).await.unwrap(), "SITE", "asked for again in the new mode");
+}
+
+#[tokio::test]
+async fn a_sites_token_is_dropped_alone_when_its_host_rejects_it_and_with_the_accounts_own() {
+    let server = MockServer::start().await;
+    mock_site_refresh(&server, "a.sharepoint.com", 200, site_answer("SITE"), 2).await;
+    let (tokens, _) = read_write_manager(&server, Arc::new(RefreshTokenMemoryStore::with_token("RT0")));
+    tokens.seed(&response("GRAPH", 3600)).await;
+    tokens.site_token("a.sharepoint.com", SiteAccess::Read).await.unwrap();
+    tokens.reject("SITE").await;
+    assert_eq!(tokens.access_token().await.unwrap(), "GRAPH");
+    tokens.site_token("a.sharepoint.com", SiteAccess::Read).await.unwrap();
+
+    tokens.forget().await.unwrap();
+    assert!(matches!(tokens.site_token("a.sharepoint.com", SiteAccess::Read).await, Err(AuthError::SignedOut)));
+}
+
+/// A sign-in for another drive asks for what the account's own refreshes do, and says all the
+/// answer grants; its refresh token is the other's, and the account keeps its own, its token and
+/// its grant.
+#[tokio::test]
+async fn a_sign_in_for_another_drive_leaves_the_accounts_own_refresh_token() {
+    let server = MockServer::start().await;
+    let answer = json!({"access_token": "AT-B", "expires_in": 3600, "refresh_token": "RT-B", "scope": "Files.ReadWrite Files.Read.All"});
+    mock_refresh(&server, 200, answer, 1).await;
+    let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+    let (tokens, _) = read_write_manager(&server, Arc::clone(&store));
+    tokens.seed(&response("AT0", 3600)).await;
+    let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = Arc::clone(&told);
+    tokens.set_on_granted(Arc::new(move |_, _| hook.store(true, std::sync::atomic::Ordering::SeqCst)));
+
+    let given = tokens.sign_in_for_another().await.unwrap();
+    assert_eq!((given.access_token.as_str(), given.refresh_token.as_deref()), ("AT-B", Some("RT-B")));
+    assert_eq!(given.scope.as_deref(), Some("Files.ReadWrite Files.Read.All"));
+    assert_eq!(store.current().as_deref(), Some("RT0"));
+    assert_eq!(tokens.access_token().await.unwrap(), "AT0");
+    assert!(!told.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// A sign-in as allowed asks for its own scope whatever the account's refreshes ask, and leaves the
+/// account its refresh token and its token; not given, for whatever reason, it signs nobody out.
+#[tokio::test]
+async fn a_sign_in_as_allowed_asks_for_its_scope_and_changes_nothing_of_the_account() {
+    let gives = json!({"access_token": "AT-W", "expires_in": 3600, "refresh_token": "RT-W", "scope": "Files.ReadWrite"});
+    let cases = [
+        (200, gives, true),
+        (400, json!({"error": "invalid_grant", "suberror": "consent_required", "error_description": "AADSTS65001"}), false),
+        (400, json!({"error": "invalid_grant", "error_description": "AADSTS50173"}), false),
+        (503, json!({}), false),
+        (200, json!({"access_token": "AT-W", "expires_in": 3600}), false),
+    ];
+    for (status, answer, is_given) in cases {
+        let server = MockServer::start().await;
+        mock_refresh(&server, status, answer.clone(), 1).await;
+        let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+        let (tokens, state) = manager(&server, Arc::clone(&store));
+        tokens.seed(&response("AT0", 3600)).await;
+        let given = tokens.sign_in_as_allowed("Files.ReadWrite offline_access").await;
+        assert_eq!(given.is_ok(), is_given, "{answer}: {:?}", given.err());
+        let asked = server.received_requests().await.unwrap();
+        assert!(String::from_utf8_lossy(&asked[0].body).contains("scope=Files.ReadWrite+offline_access"));
+        assert_eq!((state.get().state, state.get().last_error.as_str()), (SignInState::SignedIn, ""), "{answer}");
+        assert_eq!((store.current().as_deref(), tokens.access_token().await.unwrap().as_str()), (Some("RT0"), "AT0"), "{answer}");
+    }
+}
+
+/// A refresh that is refused, or gives no refresh token, gives no sign-in, and the account stays
+/// signed in with its own refresh token: its own next refresh says whether it still may.
+#[tokio::test]
+async fn a_sign_in_for_another_drive_that_is_not_given_signs_nobody_out() {
+    let refused = json!({"error": "invalid_grant", "error_description": "AADSTS50173"});
+    for (status, answer) in [(400, refused), (200, json!({"access_token": "AT-B", "expires_in": 3600}))] {
+        let server = MockServer::start().await;
+        mock_refresh(&server, status, answer, 1).await;
+        let store = Arc::new(RefreshTokenMemoryStore::with_token("RT0"));
+        let (tokens, state) = manager(&server, Arc::clone(&store));
+        assert!(matches!(tokens.sign_in_for_another().await, Err(AuthError::Transient(_))));
+        assert_eq!((state.get().state, state.get().last_error.as_str()), (SignInState::SignedIn, ""));
+        assert_eq!(store.current().as_deref(), Some("RT0"));
+    }
 }

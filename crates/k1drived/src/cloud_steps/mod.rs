@@ -117,6 +117,7 @@
 // test: a_step_that_names_an_item_of_another_drive_sends_nothing
 // test: a_step_about_a_drive_the_folder_opened_goes_to_it_and_nothing_moves_across_drives
 // test: a_full_drive_of_a_folder_shared_with_the_account_is_the_owners_and_not_the_accounts
+// test: a_document_saved_in_a_library_behind_a_shortcut_goes_up_once
 // test: a_directorys_removal_is_not_sent_once_the_rows_say_cloud_has_more_in_it
 // test: a_write_refused_for_an_item_removed_meanwhile_ends_the_step_as_rows_changed
 // A `CloudError::ItemChanged` is answered `ItemChanged` and waits for a listing to write the
@@ -134,6 +135,7 @@ use k1drive_tree::{ConfirmedItem, Item, ItemPlace, ItemVersions, LocalItemId, Cl
 
 use crate::mount::{ItemContentFiles, LocalContentFile};
 use crate::sync_parts::cloud_space::CloudSpace;
+use crate::sync_parts::rewritten_files::RewrittenFiles;
 use crate::sync_parts::running_steps::RunningSteps;
 use crate::sync_parts::step_outcome::{RowsChangedFollowUp, StepEvent, StepFailure, StepObstacle, StepOutcome, StepRefusal, StepTrouble};
 
@@ -239,14 +241,16 @@ pub(crate) struct CloudSteps {
     /// Asked about a `NoSpace` of a step that sends no content, and told the bytes of each
     /// upload that was committed (`CloudSpace::count_uploaded`).
     cloud_space: Arc<CloudSpace>,
+    /// Told of each upload that was committed whether the cloud rewrote its content.
+    rewritten_files: Arc<RewrittenFiles>,
 }
 
 impl CloudSteps {
     /// Made by the folder's start (`sync_tasks::start_order::start_sync_tasks`),
     /// with the parts it made before.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(cloud: CloudAccess, tree_lock: Arc<tokio::sync::Mutex<()>>, content_files: Arc<ItemContentFiles>, content_upload: ContentUpload, name_holders: NameHolders, lost_answers: LostAnswers, made_items: MadeItems, running_steps: Arc<RunningSteps>, cloud_space: Arc<CloudSpace>) -> Self {
-        Self { cloud, tree_lock, content_files, content_upload, name_holders, lost_answers, made_items, running_steps, cloud_space }
+    pub fn new(cloud: CloudAccess, tree_lock: Arc<tokio::sync::Mutex<()>>, content_files: Arc<ItemContentFiles>, content_upload: ContentUpload, name_holders: NameHolders, lost_answers: LostAnswers, made_items: MadeItems, running_steps: Arc<RunningSteps>, cloud_space: Arc<CloudSpace>, rewritten_files: Arc<RewrittenFiles>) -> Self {
+        Self { cloud, tree_lock, content_files, content_upload, name_holders, lost_answers, made_items, running_steps, cloud_space, rewritten_files }
     }
 
     /// Runs `step` and answers what came of it: the function of its case. Called by the
@@ -500,15 +504,25 @@ impl CloudSteps {
     }
 
     /// After the commit of an upload was written, with no lock: the file that was sent is
-    /// marked, and the bytes counted off the space the cloud has.
+    /// marked, the bytes counted off the space the account's own drive has when it went there, and whether the cloud rewrote
+    /// the content noted (`RewrittenFiles::note_sent`).
     async fn mark_sent_content(&self, item: &ItemVersions, file: &Arc<LocalContentFile>, sent: &SentContent) {
+        if sent.item.item.drive_id == self.cloud.drive_id {
+            self.cloud_space.count_uploaded(file.size());
+        }
+        // The content the cloud made of the one sent is not this file's: its tag would say that
+        // the file holds it. The plan takes the cloud's content, which marks the file.
+        let is_rewritten = sent.item.rewritten_from.is_some();
+        self.rewritten_files.note_sent(item.local_item_id, is_rewritten);
+        if is_rewritten {
+            return;
+        }
         let (content_files, marked_file, confirmed) = (Arc::clone(&self.content_files), Arc::clone(file), sent.item.clone());
         match crate::task_start::blocking(move || content_files.mark_sent_file(&marked_file, &confirmed)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!("the file of item {} is not marked as sent: {error}", item.local_item_id),
             Err(error) => tracing::warn!("the marking of the file of item {} ended: {error}", item.local_item_id),
         }
-        self.cloud_space.count_uploaded(file.size());
     }
 
     /// `SendNewFile`: a file made here is sent, with its content, into `parent` under

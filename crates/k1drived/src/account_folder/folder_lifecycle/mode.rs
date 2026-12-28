@@ -11,9 +11,12 @@
 
 use std::sync::{Arc, Weak};
 
+use k1drive_cloud::LibraryReadOnly;
+
 use super::folder::{Standing, Sync, Why};
 use super::FolderLifecycle;
 use crate::account::folder_drive::DriveAvailabilityWatch;
+use crate::account::state::WritesRefusal;
 use crate::account::{HeldUnsentChanges, AccountFolder};
 use crate::config::Mode;
 use crate::sync_parts::sending_holds::SendingHold;
@@ -113,8 +116,9 @@ impl FolderLifecycle {
     ///    `SendingHolds::set_writes_refusal`. This is the ONE place that sets and ends
     ///    them from outside the sync. The drive is asked once the folder's lock is held, which
     ///    a start keeps for long: no hold is set from an answer older than the start's. The consent to reach all
-    ///    files goes to the running sync's `SharedFolderStates` (what holds a shared folder
-    ///    that refuses its listing); a change lists the shortcuts again (`refresh`);
+    ///    files and the mode go to the running sync's `SharedFolderStates` (what holds a shared folder
+    ///    that refuses its listing, and whether the rules of a library matter); a change that asks
+    ///    for it lists the shortcuts again (`refresh`);
     /// 3. a folder whose sync could not start because no drive was known
     ///    (`Why::DriveNotKnown`) started again, inside a change, when the account or
     ///    `config.toml` names a drive now.
@@ -131,12 +135,17 @@ impl FolderLifecycle {
             let folder = self.folder.read().await;
             let availability = self.wiring.folder_drive.availability();
             let signed_in_again = folder.running().and_then(|started| {
-                if started.shared_folder_states.set_consent(availability.all_files_consent) {
+                if started.shared_folder_states.set_account(availability.all_files_consent, availability.mode == Mode::ReadWrite) {
                     started.tasks.poll().refresh();
                 }
                 let sending_holds = started.tasks.sending_holds();
                 let says_signed_out = sending_holds.find(now) == Some(SendingHold::SignedOut);
-                sending_holds.set_writes_refusal(availability.writes_refusal.clone());
+                let is_new = sending_holds.set_writes_refusal(availability.writes_refusal.clone());
+                // A library switched to read-write waits for its owner's rules, and one K1Drive was just
+                // allowed to change has an answer of before: asked now, not at the next cycle's time.
+                if is_new && matches!(availability.writes_refusal, Some(WritesRefusal::Library(LibraryReadOnly::NotChecked | LibraryReadOnly::WritesNotGranted))) {
+                    started.tasks.poll().refresh();
+                }
                 if availability.read_refusal.is_some() {
                     if !says_signed_out {
                         started.tasks.hold_for_sign_out();

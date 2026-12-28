@@ -30,7 +30,7 @@ fn of_owner(mut item: Item) -> Item {
 fn input_shown_at(shown_at: i64, items: Vec<Item>) -> SyncPlanInput {
     let mut given = input(items);
     let own = given.cloud_file_systems.find(CloudFileSystemId::OWN).unwrap().clone();
-    given.cloud_file_systems = CloudFileSystems::new(vec![own, CloudFileSystem { id: SHARED, folder: owners("T"), shown_at: id(shown_at), inside: None }]);
+    given.cloud_file_systems = CloudFileSystems::new(vec![own, CloudFileSystem { id: SHARED, folder: owners("T"), shown_at: id(shown_at), drive_kind: None, library_rule: None, is_drive_root: false, inside: None }]);
     given
 }
 
@@ -62,6 +62,20 @@ fn what_is_made_in_a_shortcut_is_sent_into_the_folder_it_points_to() {
     // Moved within the shared folder, into it from a directory of it.
     let given = shared_input(vec![shortcut(), of_owner(synced_directory(3, id(2), "d")), moved_here(of_owner(synced_file(4, id(3), "f")), id(2), "f")]);
     assert_eq!(answer(&given, 4), cloud_step(CloudStep::SendMove { item: versions(&given, 4), parent: owners("T"), name: "f".into() }));
+}
+
+/// The account's own drive is full: what goes into the shared folder takes its owner's space, and
+/// is sent all the same.
+#[test]
+fn a_full_own_drive_holds_nothing_of_a_shared_folder() {
+    let changed = |number: i64, parent| with_content_here(synced_file(number, parent, "changed.txt"), written_here());
+    let mut given = shared_input(vec![shortcut(), of_owner(made_file(3, id(2), "new.txt")), of_owner(changed(4, id(2))), made_file(5, ROOT, "own.txt"), changed(6, ROOT)]);
+    given.is_cloud_full = true;
+    assert_eq!(answer(&given, 3), cloud_step(CloudStep::SendNewFile { item: versions(&given, 3), parent: owners("T"), name: "new.txt".into() }));
+    assert_eq!(answer(&given, 4), cloud_step(CloudStep::SendContent { item: versions(&given, 4) }));
+    for number in [5, 6] {
+        assert_eq!(answer(&given, number), Answer::Wait(WaitReason::User(Reason::WaitingForSpace)), "item {number}");
+    }
 }
 
 /// A directory made here, with a file in it, and not sent when a shortcut of its name comes: it
@@ -230,7 +244,7 @@ fn with_a_second_folder(mut given: SyncPlanInput, drive: &str) -> SyncPlanInput 
     let folder = CloudItemReference { drive_id: DriveId::new(drive).unwrap(), item_id: CloudItemId::new("U") };
     let shared = given.cloud_file_systems.find(SHARED).unwrap().clone();
     let own = given.cloud_file_systems.find(CloudFileSystemId::OWN).unwrap().clone();
-    given.cloud_file_systems = CloudFileSystems::new(vec![own, shared, CloudFileSystem { id: second, folder, shown_at: id(20), inside: None }]);
+    given.cloud_file_systems = CloudFileSystems::new(vec![own, shared, CloudFileSystem { id: second, folder, shown_at: id(20), drive_kind: None, library_rule: None, is_drive_root: false, inside: None }]);
     given.full_listings_to_end.insert(second);
     given
 }

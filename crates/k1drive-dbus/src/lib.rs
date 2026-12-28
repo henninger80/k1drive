@@ -79,6 +79,9 @@ pub mod sign_in {
     /// The sign-in succeeded: the account was made and is in `List`; the message is its
     /// label, and the account its path.
     pub const SIGNED_IN: &str = "signed-in";
+    /// A sign-in for a SharePoint library succeeded: no account was made yet. The library is
+    /// found and added with its number; the message is the person's email, and may be empty.
+    pub const READY: &str = "ready";
     /// `Accounts.CancelSignIn`, or a newer `SignIn`.
     pub const CANCELLED: &str = "cancelled";
     /// The drive is another account's, whose label the message is, and whose path the

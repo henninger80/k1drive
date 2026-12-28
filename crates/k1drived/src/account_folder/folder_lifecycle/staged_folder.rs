@@ -61,7 +61,7 @@ pub(in crate::account_folder) fn make_kept_parts(fixture: &ItemFixture) -> KeptF
 pub(in crate::account_folder) fn publish_folder(published_folder: &tokio::sync::watch::Sender<PublishedFolder>, path: &Path, sync: Sync, parts: Option<KeptFolderParts>) {
     let mut folder = Folder::new();
     folder.is = Is::Up(Up { record: make_record(path, parts), sync, take_down_try: None });
-    published_folder.send_replace(super::publish::publish(&folder, crate::cloud_service::CloudService::OneDrive).published_folder);
+    published_folder.send_replace(super::publish::publish(&folder, crate::cloud_service::DriveKind::OneDrive).published_folder);
 }
 
 /// Lets go of what `published_folder` published, with `also`, where a thread may be joined:
@@ -138,7 +138,12 @@ pub(in crate::account_folder) fn make_service_with_drive(fixture: &ItemFixture, 
 /// published as a start of the lifecycle's leaves it. The test ends it with
 /// [`end_running_sync`] before the fixture goes.
 pub(in crate::account_folder) async fn stage_running_sync(lifecycle: &Arc<FolderLifecycle>, fixture: &ItemFixture, drive: k1drive_onedrive::drive::DriveClient) {
-    let mut input = crate::sync_tasks::tests::make_start_input(fixture, drive);
+    stage_running_sync_from(lifecycle, fixture, crate::sync_tasks::tests::make_start_input(fixture, drive)).await;
+}
+
+/// [`stage_running_sync`], started from `input` with the lifecycle's own lease, state and
+/// take-down report: for a drive, or what the cycles tell, of the test's own.
+pub(in crate::account_folder) async fn stage_running_sync_from(lifecycle: &Arc<FolderLifecycle>, fixture: &ItemFixture, mut input: crate::sync_tasks::start_order::FolderStartInput) {
     input.lease = crate::sync_parts::lease::Lease::on(&lifecycle.folder);
     input.state = lifecycle.state.clone();
     input.take_down_report = lifecycle.take_down_report();

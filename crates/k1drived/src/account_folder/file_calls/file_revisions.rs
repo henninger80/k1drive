@@ -106,8 +106,8 @@ pub enum RestoreRefusal {
 
 /// Whether a restore may be sent in `case`, or the next part of one go. Pure.
 ///
-/// Whatever holds all sending to the cloud holds a restore too, but for an unanswering
-/// cloud and a first listing that has not ended: the restore is guarded by the item tag read
+/// Whatever holds all sending to the cloud holds a restore too, but for a library that
+/// gives nothing, an unanswering cloud and a first listing that has not ended: the restore is guarded by the item tag read
 /// just before it, not by the rows, and the cloud answers it or not right then. Then the
 /// folder must take changes, and the file must be closed for writing and hold nothing of its
 /// own that is not uploaded, and must not be in a folder shared with the account that takes no
@@ -121,7 +121,7 @@ pub(crate) fn decide_restore(case: &RestoreCase) -> Result<(), RestoreRefusal> {
         Some(SendingHold::Throttled { until }) => {
             return Err(RestoreRefusal::Throttled { seconds_left: until.saturating_sub(case.now).max(1).unsigned_abs() })
         }
-        Some(SendingHold::Unreachable | SendingHold::FirstListingNotEnded) | None => {}
+        Some(SendingHold::LibraryRefused | SendingHold::Unreachable | SendingHold::FirstListingNotEnded) | None => {}
     }
     if case.access_mode == AccessMode::ReadOnly {
         return Err(RestoreRefusal::ReadOnly);
@@ -237,7 +237,7 @@ impl FileCalls {
 
     /// The name of the account's service, as a refusal says it.
     fn service_name(&self) -> &'static str {
-        self.account_section.service().name()
+        self.account_section.drive_kind().name()
     }
 
     /// The file at `path`, as the folder's mount shows it, and its sync state: refused for
@@ -284,7 +284,7 @@ impl FileCalls {
     async fn check_restore(&self, first: Option<&SyncRoot>, file: &ItemPathStatus, sync_state: FileSyncState, shown: &str) -> Result<SyncRoot, SyncError> {
         let published = self.read_published_folder();
         let (Some(record), Some(parts), Some(holds), Some(_)) = (published.record.as_ref(), published.parts.as_ref(), published.sending_holds.as_ref(), published.running()) else {
-            return Err(published.refuse_without_sync(self.account_section.service()));
+            return Err(published.refuse_without_sync(self.account_section.drive_kind()));
         };
         if first.is_some_and(|first| !is_same_folder(first, &record.root)) {
             return Err(SyncError::ItemChanged(format!("{shown} is in another folder now, registered after its versions were read")));

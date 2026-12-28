@@ -1,7 +1,8 @@
-//! What Account Settings, Settings and the page that adds an account show:
+//! What Drive Settings, Settings and the page that adds an account show:
 //! [`account_settings`], [`app_settings`] and [`sign_in`].
 
 use k1drive_dbus::overall::Reason;
+use k1drive_text::DriveKind;
 
 use crate::account_list::AccountList;
 use crate::account_record::{
@@ -31,30 +32,44 @@ pub const ON_BATTERY: [&str; 3] = ["sync", "power-saver", "pause"];
 /// The choices of Proxy, in the order the box lists them.
 pub const PROXY: [&str; 3] = ["system", "none", "manual"];
 
-/// Account Settings of `record`.
+/// Drive Settings of `record`.
 pub fn account_settings(list: &AccountList, record: Option<&AccountRecord>, home: &str) -> AccountSettingsData {
     let Some(record) = record else { return AccountSettingsData { remove_enabled: true, ..AccountSettingsData::default() } };
     let account = &record.account;
     let folder = &record.folder;
-    let cloud = account.service.name();
+    let cloud = record.drive_kind().name();
     let available = record.available();
     let signed_in = available && account.state == SIGNED_IN;
-    let on = account.mode == READ_WRITE;
+    // Why SharePoint keeps a library read-only: the switch is off then, and cannot be used.
+    let obstacle = k1drive_text::library_rules::switch_text(&account.two_way_sync_ruled_out_by);
+    // A library whose rules are not known is on two-way sync all the same: chosen, and allowed.
+    let library_read_only = k1drive_text::library_rules::text(&account.library_read_only);
+    let on = account.mode == READ_WRITE || library_read_only.is_some();
     let toward_two_way = record.switching_to == READ_WRITE;
     let toward_read_only = record.switching_to == READ_ONLY || account.read_only_wanted;
-    let shown = toward_two_way || (on && !toward_read_only);
-    let two_way_description = if !shown {
+    let shown = obstacle.is_none() && (toward_two_way || (on && !toward_read_only));
+    let is_ruled_out = obstacle.is_some();
+    let two_way_description = if let Some(why) = obstacle {
+        why
+    } else if !shown {
         let read_only = format!("Files from {cloud} arrive and open as usual, but can't be changed here, and nothing is uploaded.");
         if on {
             read_only
         } else {
-            format!("{read_only} Turning it on opens your browser once more to allow K1Drive to change your files.")
+            format!("{read_only} Turning it on may open your browser, to allow K1Drive to change your files.")
         }
+    } else if let Some(why) = library_read_only {
+        why.to_owned()
     } else if on && !folder.writable {
         "Two-way sync is on, but the folder can't be watched right now, so nothing is uploaded. If it stays so, Status says why."
             .to_owned()
     } else {
-        format!("What you add, change, rename, move or delete in the folder is uploaded to {cloud} and shows on your other devices.")
+        match record.drive_kind() {
+            DriveKind::SharePoint => "What you add, change, rename, move or delete in the folder is uploaded to the library, for everyone who uses it.".to_owned(),
+            DriveKind::OneDrive | DriveKind::GoogleDrive => {
+                format!("What you add, change, rename, move or delete in the folder is uploaded to {cloud} and shows on your other devices.")
+            }
+        }
     };
     // While a switch to two-way waits in the browser, the card over the window says so.
     let mode_line = if !(toward_two_way || toward_read_only) || record.mode_sign_in_pending() {
@@ -77,6 +92,8 @@ pub fn account_settings(list: &AccountList, record: Option<&AccountRecord>, home
     // a Google Drive account reach the files shared with them already.
     let all_files_given = account.all_files_consent == ALL_FILES_GIVEN;
     let all_files_shown = signed_in && (all_files_given || account.all_files_consent == ALL_FILES_NOT_GIVEN);
+    let others: Vec<String> = list.neighbours(record).map(AccountRecord::title).collect();
+    let (library_name, site, address) = &account.library;
     // While the account waits for the Secret Service, the service refuses what needs its
     // sign-in, a change of app registration and a removal among them.
     let waiting = account.state == WAITING_FOR_SECRET_SERVICE;
@@ -88,13 +105,18 @@ pub fn account_settings(list: &AccountList, record: Option<&AccountRecord>, home
         account_error: error.as_str().into(),
         sync_error: record.sync_error.as_str().into(),
         remove_error: match &list.remove_failed {
-            Some(path) if *path == record.path => format!("This account was not disconnected: {}", list.remove_error).into(),
+            Some(path) if *path == record.path => format!("This drive was not disconnected: {}", list.remove_error).into(),
             _ => Default::default(),
         },
         label: record.label().into(),
         person: if account.display_name.is_empty() { format!("{} account", account.service.company()) } else { account.display_name.clone() }
             .into(),
-        email: account.email.as_str().into(),
+        signed_in_as: if signed_in && !account.email.is_empty() { format!("Signed in as {}", account.email) } else { "Sign-in".to_owned() }.into(),
+        also_used_by: others.join("\n").into(),
+        sign_out_asks: list.signed_out_with(record).next().is_some(),
+        library: library_name.as_str().into(),
+        site: site.as_str().into(),
+        library_address: address.as_str().into(),
         registration: app_registration::line(&account.registration, account.service).into(),
         change_registration_enabled: !changing_registration && !toward_two_way && account.state != SIGNING_IN && !waiting,
         all_files_shown,
@@ -108,7 +130,7 @@ pub fn account_settings(list: &AccountList, record: Option<&AccountRecord>, home
         allow_all_files_enabled: !changing_registration && !toward_two_way && !toward_read_only,
         two_way: shown,
         two_way_description: two_way_description.into(),
-        two_way_enabled: signed_in && !toward_two_way && !toward_read_only && !changing_registration,
+        two_way_enabled: signed_in && !is_ruled_out && !toward_two_way && !toward_read_only && !changing_registration,
         mode_line: mode_line.into(),
         read_only_pending: account.read_only_wanted,
         read_only_buttons_enabled: record.switching_to.is_empty() && !changing_registration,

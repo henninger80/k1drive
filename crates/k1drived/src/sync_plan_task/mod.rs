@@ -115,6 +115,7 @@
 // test: the_items_blocked_by_a_plan_are_announced_with_the_directories_above_them
 // test: what_a_settlement_wrote_is_announced_and_the_conflicts_counted_again_unless_the_loop_is_stopping
 // test: a_download_that_would_not_leave_the_free_space_kept_is_held_and_said
+// test: a_file_the_cloud_rewrote_is_downloaded_after_its_content_was_taken_and_no_other
 // test: the_pool_reaches_its_ceiling_while_there_is_work_beyond_its_slots_and_not_without
 // test: the_folders_above_a_blocked_item_with_a_mark_are_blocked_and_none_above_one_left_here
 // test: an_item_the_plan_answers_more_than_once_has_its_fault_then_its_exclusion_then_its_wait
@@ -126,13 +127,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use k1drive_dbus::TransferOutcome;
-use k1drive_cloud::CloudDrive;
 use k1drive_cloud::Quota as CloudQuota;
 use k1drive_cloud::transfer_pool::TransferPool;
-use k1drive_tree::{CloudFileSystemId, FolderStep, FullListingCause, LocalItemId, Reason, Store, SyncPlan, SyncStep, WaitReason};
+use k1drive_tree::{CloudFileSystemId, FolderStep, FullListingCause, ItemVersions, LocalItemId, Reason, Store, SyncPlan, SyncStep, WaitReason};
 use tokio_util::sync::CancellationToken;
 
+use crate::cloud_drives::CloudDrives;
 use crate::sync_parts::published_plan::{list_shown_blocked, ItemAnswer, PublishedPlan};
+use crate::sync_parts::rewritten_files::RewrittenFiles;
 use crate::sync_parts::running_steps::{RunningStep, RunningSteps, StepClass, WithdrawalCause};
 use crate::sync_parts::step_outcome::{StepFailure, StepObstacle, StepOutcome, StepRefusal};
 use crate::sync_parts::shared_folder_states::SharedFolderStates;
@@ -191,6 +193,11 @@ pub(crate) struct SyncPlanTaskParts {
     pub(crate) running_steps: Arc<RunningSteps>,
     pub(crate) sending_holds: Arc<SendingHolds>,
     pub(crate) cloud_space: Arc<CloudSpace>,
+    /// The account's own drive, whose space `cloud_space` is.
+    pub(crate) drive_id: k1drive_tree::DriveId,
+    /// The files sent whose content the cloud rewrote, which the sending notes: each is
+    /// downloaded once the folder took the cloud's content.
+    pub(crate) rewritten_files: Arc<RewrittenFiles>,
     pub(crate) published_plan: Arc<PublishedPlan>,
     /// Asks the listing for a cycle.
     pub(crate) poll: ListingPollHandle,
@@ -212,9 +219,9 @@ pub(crate) struct SyncPlanTaskParts {
     /// `CloudSpace::apply_own_read`. On `WakeCause::QuotaRead` it is NOT asked: another
     /// read the quota and applied it.
     pub(crate) quota_reader: Arc<dyn Fn() -> RunningFuture<Option<CloudQuota>> + Send + Sync>,
-    /// The folder's drive, asked by each plan which names it refuses
+    /// The folder's drives, each asked by the plan which names it refuses
     /// (`plan_input::find_name_refusal`).
-    pub(crate) drive: Arc<dyn CloudDrive>,
+    pub(crate) drives: CloudDrives,
     /// The folder's activity log: every event the settlement of a step wrote into the
     /// store is announced through it (`Activity::announce`: `ActivityLog.Added`), and
     /// `Conflicts.Count` read again after a conflict (`Activity::prune`). The task is the
@@ -820,8 +827,8 @@ impl SyncPlanTask {
     /// those the round answers (`PlannedRound::local_step_tries`): the ones the rows of
     /// that reading still say.
     async fn make_plan(&self, facts: DaemonFacts) -> Result<PlannedRound, k1drive_tree::TreeError> {
-        let drive = Arc::clone(&self.parts.drive);
-        let round = self.parts.store.read_items_for_plan(move |items| plan_input::plan_round(items, &facts, drive.as_ref())).await?;
+        let drives = self.parts.drives.clone();
+        let round = self.parts.store.read_items_for_plan(move |items| plan_input::plan_round(items, &facts, &drives)).await?;
         *crate::panic::lock(&self.local_step_tries) = round.local_step_tries.clone();
         Ok(round)
     }
@@ -854,20 +861,19 @@ impl SyncPlanTask {
     /// Starts the steps of `planned` that can start at `now`
     /// (`step_choice::decide_steps_to_start`): the `ShowItem` steps as one task, every
     /// other as its own. Answers what
-    /// stays of them ([`StartedSteps`]). While the cloud is full no content is sent: the
-    /// steps of the last plan that send content stay, each would be refused in its turn. And
+    /// stays of them ([`StartedSteps`]). While the cloud is full no content is sent
+    /// into it: the steps of the last plan that send content there stay, each would be refused in
+    /// its turn; what goes into a shared folder's drive starts. And
     /// no download of a pinned file that would not leave the free space the account keeps
     /// ([`hold_downloads_for_space`](Self::hold_downloads_for_space)): it stays too.
     fn start_steps(self: &Arc<Self>, planned: Vec<SyncStep>, now: i64) -> StartedSteps {
         let parts = &self.parts;
-        let mut held_classes = parts.sending_holds.list_held_classes(now);
-        if parts.cloud_space.is_full() {
-            held_classes.insert(StepClass::Content);
-        }
+        let held_classes = parts.sending_holds.list_held_classes(now);
+        let full_drive = parts.cloud_space.is_full().then_some(&parts.drive_id);
         let running = parts.running_steps.list_steps();
         let held = self.hold_downloads_for_space(planned, &running);
         let (planned, held_for_space) = (held.steps, held.held);
-        let mut choice = step_choice::decide_steps_to_start(planned, &running, &self.read_step_limits(), &held_classes);
+        let mut choice = step_choice::decide_steps_to_start(planned, &running, &self.read_step_limits(), &held_classes, full_drive);
         if !choice.show_steps.is_empty() {
             self.start_show_steps(choice.show_steps);
         }
@@ -1124,6 +1130,7 @@ impl SyncPlanTask {
             let reason = reason.map(|reason| reason.to_string()).unwrap_or_default();
             parts.transfer_ends.tell(TransferEnd { direction: Direction::Upload, id: running.id, path: listed.path, outcome, reason });
         }
+        self.download_rewritten_files(&ended);
         // What was written and changed is said, once no step of these runs: the events, the thumbnail filler.
         self.announce_settled_steps(&settled, &written.rows).await;
         let waited_for = parts.published_plan.list_items_waited_for();
@@ -1132,6 +1139,32 @@ impl SyncPlanTask {
         let is_plan_made_since_start = not_landings_alone().any(|(_, is_planned)| *is_planned);
         let downloads_left = ended.iter().zip(&settled).filter(|((step, outcome), (_, settlement))| step_settlement::is_download_left(step, outcome, settlement)).map(|((step, _), _)| step.local_item_id()).collect();
         SettledSteps { is_landings_alone: not_landings_alone().next().is_none(), has_change, is_plan_made_since_start, downloads_left }
+    }
+
+    /// Of `ended`, each step that took the cloud's content of a file sent from here that the
+    /// cloud rewrote (`RewrittenFiles`): the file was whole on this computer until then, and
+    /// is downloaded at once (`StepRunners::download_sent_file`), unless it would not leave
+    /// the free space the account keeps, as with the download of a pinned file. It is then
+    /// online-only, and nothing says so: no one asked to keep it here.
+    fn download_rewritten_files(&self, ended: &[(SyncStep, StepOutcome)]) {
+        let parts = &self.parts;
+        let taken: Vec<&ItemVersions> = ended
+            .iter()
+            .filter_map(|(step, outcome)| match (step, outcome) {
+                (SyncStep::Folder(FolderStep::TakeCloudContent { item }), StepOutcome::Written { .. }) => Some(item),
+                _ => None,
+            })
+            .filter(|item| parts.rewritten_files.take(item.local_item_id))
+            .collect();
+        if taken.is_empty() {
+            return;
+        }
+        let sizes: Vec<u64> = taken.iter().map(|item| item.cloud.as_ref().and_then(|cloud| cloud.content.as_ref()).map_or(0, |content| content.size())).collect();
+        let running_bytes = parts.running_steps.list_steps().iter().filter(|step| step.class == StepClass::Download).map(|step| step.total).sum();
+        let is_held = disk_space::decide_downloads_held_for_space(&sizes, running_bytes, (parts.free_space_reader)(), (parts.free_space_reserve_reader)());
+        for (item, _) in taken.into_iter().zip(is_held).filter(|(_, is_held)| !is_held) {
+            (parts.step_runners.download_sent_file)(item.clone());
+        }
     }
 
     /// Publishes what a plan answered: the answers per item (`describe_plan_answers`,
